@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useParams, useNavigate, Link, useOutletContext } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/services/api';
@@ -29,32 +29,36 @@ export const DocumentDetails: React.FC = () => {
   const navigate = useNavigate();
   const { user } = useAuth();
   const { showToast } = useToast();
+  const outlet = useOutletContext<{ folders?: Folder[]; documents?: DocumentItem[]; refreshData?: () => void }>() || {};
 
-  const [document, setDocument] = useState<DocumentItem | null>(null);
-  const [folders, setFolders] = useState<Folder[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const cachedDoc = id ? outlet.documents?.find((d) => d.id === id) || null : null;
+  const [fetchedDoc, setFetchedDoc] = useState<DocumentItem | null>(null);
+  const [fetchedFolders, setFetchedFolders] = useState<Folder[]>([]);
+  const [isLoading, setIsLoading] = useState(!cachedDoc);
 
   const [showPreview, setShowPreview] = useState(false);
   const [showActions, setShowActions] = useState(false);
   const [showVersions, setShowVersions] = useState(false);
 
-  const loadDoc = async () => {
+  const loadDoc = useCallback(async () => {
     if (!id || !user) return;
-    setIsLoading(true);
     const [doc, flds] = await Promise.all([
       api.getDocumentById(id),
-      api.getFolders(user.id),
+      api.getFolders(user.id, true),
     ]);
-    setDocument(doc);
-    setFolders(flds);
+    if (doc) setFetchedDoc(doc);
+    setFetchedFolders(flds);
     setIsLoading(false);
-  };
+  }, [id, user]);
 
   useEffect(() => {
     loadDoc();
-  }, [id, user]);
+  }, [loadDoc]);
 
-  if (isLoading) {
+  const document = fetchedDoc || cachedDoc;
+  const folders = fetchedFolders.length > 0 ? fetchedFolders : outlet.folders || [];
+
+  if (isLoading && !document) {
     return (
       <div className="p-8 text-center text-slate-500">
         <div className="w-8 h-8 border-4 border-emerald-500/20 border-t-neon-mint rounded-full animate-spin mx-auto mb-3" />
@@ -79,6 +83,7 @@ export const DocumentDetails: React.FC = () => {
   const handleDelete = async () => {
     if (!user) return;
     await api.softDeleteDocument(document.id);
+    outlet.refreshData?.();
     showToast('warning', 'Moved to Trash', `"${document.title}" moved to trash.`);
     navigate('/documents');
   };
@@ -242,14 +247,20 @@ export const DocumentDetails: React.FC = () => {
         isOpen={showActions}
         onClose={() => setShowActions(false)}
         folders={folders}
-        onUpdated={loadDoc}
+        onUpdated={async () => {
+          await loadDoc();
+          outlet.refreshData?.();
+        }}
       />
 
       <DocumentVersionModal
         document={document}
         isOpen={showVersions}
         onClose={() => setShowVersions(false)}
-        onVersionUpdated={loadDoc}
+        onVersionUpdated={async () => {
+          await loadDoc();
+          outlet.refreshData?.();
+        }}
       />
     </div>
   );

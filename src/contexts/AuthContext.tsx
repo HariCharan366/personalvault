@@ -173,59 +173,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      let restored = false;
+      // Hydrate from cached session immediately so page reloads never wait on slow network calls
+      const rawCached = localStorage.getItem(LOCAL_STORAGE_AUTH_KEY);
+      let cachedParsed: { user?: AuthUser; profile?: Profile | null; sessionId?: string } | null = null;
+      if (rawCached && mounted) {
+        try {
+          cachedParsed = JSON.parse(rawCached);
+          if (cachedParsed?.user) {
+            // Active page refresh extends the active idle window cleanly
+            writeLastActivityTimestamp();
+            if (!cachedParsed.user.email || cachedParsed.user.email === DEFAULT_VAULT_EMAIL) {
+              cachedParsed.user.id = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
+              cachedParsed.user.email = DEFAULT_VAULT_EMAIL;
+              cachedParsed.user.user_metadata = {
+                ...cachedParsed.user.user_metadata,
+                full_name: DEFAULT_VAULT_NAME,
+              };
+            }
+            if (cachedParsed.profile && cachedParsed.user.id === '9fb3d8c6-106c-4f12-90b3-c8675890036c') {
+              cachedParsed.profile.id = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
+              cachedParsed.profile.email = DEFAULT_VAULT_EMAIL;
+              cachedParsed.profile.full_name = DEFAULT_VAULT_NAME;
+            }
+            setUser(cachedParsed.user);
+            if (cachedParsed.profile) setProfile(cachedParsed.profile);
+            const savedSessionId = localStorage.getItem('personalvault_current_session_id');
+            setCurrentSessionId(savedSessionId || cachedParsed.sessionId || 'sess_default_active');
+            setIsLoading(false);
+          }
+        } catch {
+          localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
+          cachedParsed = null;
+        }
+      }
+
       if (isSupabaseConfigured()) {
         try {
           const { data } = await supabase.auth.getSession();
           if (data?.session?.user && mounted) {
-            const u = {
+            writeLastActivityTimestamp();
+            const u: AuthUser = {
               id: data.session.user.id,
               email: data.session.user.email || '',
               user_metadata: data.session.user.user_metadata,
             };
             setUser(u);
-            const prof = await api.getProfile(u.id);
+            const savedSessionId =
+              localStorage.getItem('personalvault_current_session_id') ||
+              data.session.access_token.slice(-16);
+            setCurrentSessionId(savedSessionId);
+            if (mounted) setIsLoading(false);
+
+            const prof = await api.getProfile(u.id).catch(() => null);
             if (prof && mounted) setProfile(prof);
-            const savedSessionId = localStorage.getItem('personalvault_current_session_id');
-            setCurrentSessionId(savedSessionId || data.session.access_token.slice(-16));
-            if (!readLastActivityTimestamp()) {
-              writeLastActivityTimestamp();
+            try {
+              localStorage.setItem(
+                LOCAL_STORAGE_AUTH_KEY,
+                JSON.stringify({ user: u, profile: prof || cachedParsed?.profile || null, sessionId: savedSessionId })
+              );
+            } catch {
+              // ignore storage write error
             }
-            restored = true;
+            return;
           }
         } catch (e) {
           console.error('Supabase getSession error:', e);
         }
       }
 
-      // Check local storage if not restored from Supabase session
-      if (!restored) {
-        const cached = localStorage.getItem(LOCAL_STORAGE_AUTH_KEY);
-        if (cached && mounted) {
-          try {
-            const parsed = JSON.parse(cached);
-            if (parsed.user) {
-              parsed.user.id = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
-              parsed.user.email = DEFAULT_VAULT_EMAIL;
-              parsed.user.user_metadata = { ...parsed.user.user_metadata, full_name: DEFAULT_VAULT_NAME };
-            }
-            if (parsed.profile) {
-              parsed.profile.id = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
-              parsed.profile.email = DEFAULT_VAULT_EMAIL;
-              parsed.profile.full_name = DEFAULT_VAULT_NAME;
-            }
-            setUser(parsed.user);
-            setProfile(parsed.profile);
-            const savedSessionId = localStorage.getItem('personalvault_current_session_id');
-            setCurrentSessionId(savedSessionId || parsed.sessionId || 'sess_default_active');
-            if (!readLastActivityTimestamp()) {
-              writeLastActivityTimestamp();
-            }
-          } catch {
-            localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
-          }
-        }
-      }
       if (mounted) setIsLoading(false);
     }
 
@@ -235,24 +250,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let subscription: any = null;
     if (isSupabaseConfigured()) {
       const { data: sub } = supabase.auth.onAuthStateChange(async (event, session) => {
-        if (event === 'SIGNED_IN' && session?.user) {
+        if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
           if (isSessionExpired(readLastActivityTimestamp())) {
             return;
           }
-          const u = {
+          const u: AuthUser = {
             id: session.user.id,
             email: session.user.email || '',
             user_metadata: session.user.user_metadata,
           };
           setUser(u);
-          const prof = await api.getProfile(u.id);
-          setProfile(prof);
-          const savedSessionId = localStorage.getItem('personalvault_current_session_id');
-          setCurrentSessionId(savedSessionId || session.access_token.slice(-16));
+          const savedSessionId =
+            localStorage.getItem('personalvault_current_session_id') ||
+            session.access_token.slice(-16);
+          setCurrentSessionId(savedSessionId);
+          writeLastActivityTimestamp();
+          const prof = await api.getProfile(u.id).catch(() => null);
+          if (prof && mounted) setProfile(prof);
+          try {
+            localStorage.setItem(
+              LOCAL_STORAGE_AUTH_KEY,
+              JSON.stringify({ user: u, profile: prof, sessionId: savedSessionId })
+            );
+          } catch {
+            // ignore storage write error
+          }
         } else if (event === 'SIGNED_OUT') {
-          setUser(null);
-          setProfile(null);
-          setCurrentSessionId(null);
+          const hasValidCachedSession =
+            Boolean(localStorage.getItem(LOCAL_STORAGE_AUTH_KEY)) &&
+            !isSessionExpired(readLastActivityTimestamp());
+          if (isSigningOutRef.current || !hasValidCachedSession) {
+            setUser(null);
+            setProfile(null);
+            setCurrentSessionId(null);
+          }
         }
       });
       subscription = sub.subscription;
@@ -518,6 +549,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
         if (error) return { success: false, error: error.message };
         if (data.user) {
+          writeLastActivityTimestamp();
+          if (data.session) {
+            const u: AuthUser = {
+              id: data.user.id,
+              email: data.user.email || email,
+              user_metadata: data.user.user_metadata,
+            };
+            const sessionId = crypto.randomUUID();
+            localStorage.setItem('personalvault_current_session_id', sessionId);
+            localStorage.setItem(
+              LOCAL_STORAGE_AUTH_KEY,
+              JSON.stringify({ user: u, profile: null, sessionId })
+            );
+          }
           return { success: true };
         }
         return { success: true };

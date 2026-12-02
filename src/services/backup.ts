@@ -33,10 +33,13 @@ export interface BackupImportResult {
  * Exports all folders, document metadata, and still-encrypted AES-256-GCM ciphertexts
  * into a single portable `.pvault` JSON backup without decrypting any file contents.
  */
-export async function exportEncryptedVaultBackup(userId: string): Promise<BackupExportResult> {
+export async function exportEncryptedVaultBackup(
+  userId: string,
+  sharedVault = false
+): Promise<BackupExportResult> {
   const [folders, documents] = await Promise.all([
-    api.getFolders(userId),
-    api.getDocuments(userId, false),
+    api.getFolders(userId, sharedVault),
+    api.getDocuments(userId, false, sharedVault),
   ]);
 
   const backedUpDocs: VaultBackupDocument[] = [];

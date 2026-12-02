@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useOutletContext } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/services/api';
@@ -12,21 +13,22 @@ import type { DocumentItem } from '@/types';
 export const Trash: React.FC = () => {
   const { user } = useAuth();
   const { showToast } = useToast();
+  const outlet = useOutletContext<{ refreshData?: () => void }>() || {};
 
   const [trashedDocs, setTrashedDocs] = useState<DocumentItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  const loadTrash = async () => {
+  const loadTrash = useCallback(async () => {
     if (!user) return;
     setIsLoading(true);
-    const all = await api.getDocuments(user.id, true);
+    const all = await api.getDocuments(user.id, true, true);
     setTrashedDocs(all.filter((d) => d.is_deleted));
     setIsLoading(false);
-  };
+  }, [user]);
 
   useEffect(() => {
     loadTrash();
-  }, [user]);
+  }, [loadTrash]);
 
   const handleRestore = async (doc: DocumentItem) => {
     if (!user) return;
@@ -39,7 +41,8 @@ export const Trash: React.FC = () => {
       entity_name: doc.title,
     });
     showToast('success', 'Document Restored', `"${doc.title}" has been restored to your active vault.`);
-    loadTrash();
+    await loadTrash();
+    outlet.refreshData?.();
   };
 
   const handlePermanentDelete = async (doc: DocumentItem) => {
@@ -69,7 +72,8 @@ export const Trash: React.FC = () => {
       });
 
       showToast('info', 'Permanently Purged', `"${doc.title}" was completely eliminated from cloud storage.`);
-      loadTrash();
+      await loadTrash();
+      outlet.refreshData?.();
     }
   };
 
@@ -92,7 +96,8 @@ export const Trash: React.FC = () => {
         });
       }
       showToast('success', 'Trash Emptied', 'All deleted documents permanently purged.');
-      loadTrash();
+      await loadTrash();
+      outlet.refreshData?.();
     }
   };
 

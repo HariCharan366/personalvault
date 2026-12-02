@@ -5,7 +5,7 @@ const rawUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const supabaseUrl = rawUrl.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-const CLOUD_OFFLINE_COOLDOWN_MS = 8000;
+const CLOUD_OFFLINE_COOLDOWN_MS = 3000;
 let lastCloudFailureAt = 0;
 
 export function resetCloudCooldown(): void {
@@ -23,7 +23,7 @@ const resilientFetch: typeof fetch = async (input, init) => {
 
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const isStorageTransfer = urlStr.includes('/storage/v1/object');
-  const timeoutMs = isStorageTransfer ? 25000 : 2500;
+  const timeoutMs = isStorageTransfer ? 30000 : 8000;
 
   const controller = new AbortController();
   let timedOut = false;
@@ -82,7 +82,7 @@ export const supabase: SupabaseClient = createClient(
   {
     db: {
       retry: false,
-      timeout: 4000,
+      timeout: 8000,
     },
     global: {
       fetch: resilientFetch,

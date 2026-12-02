@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { api } from '@/services/api';
+import { api, getCachedVaultSnapshot, saveVaultSnapshot } from '@/services/api';
 import { uploadEncryptedFile, downloadEncryptedFile, deleteEncryptedFile } from '@/services/storage';
 import { calculateSha256 } from '@/services/crypto';
 import { exportEncryptedVaultBackup, importEncryptedVaultBackup } from '@/services/backup';
@@ -286,6 +286,65 @@ describe('Document Management Lifecycle & Storage Operations', () => {
       process.env.VITE_SUPABASE_URL = origUrl;
       process.env.VITE_SUPABASE_ANON_KEY = origKey;
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('preserves folders and documents synchronously across refresh and exposes new vault files to logged-in users', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    resetCloudCooldown();
+
+    let uploaderFolderId: string | null = null;
+    let uploaderDocId: string | null = null;
+
+    try {
+      const uploaderId = 'usr_uploader_alpha';
+      const viewerId = 'usr_viewer_beta';
+
+      const folder = await api.createFolder({
+        user_id: uploaderId,
+        name: 'Shared Vault Refresh Folder',
+        parent_id: null,
+        color: '#00F5A0',
+      });
+      uploaderFolderId = folder.id;
+
+      const doc = await api.createDocument({
+        user_id: uploaderId,
+        title: 'Freshly Uploaded Receipt',
+        original_filename: 'receipt-2026.pdf',
+        storage_path: `${uploaderId}/receipt.enc`,
+        file_size: 4096,
+        mime_type: 'application/pdf',
+        folder_id: folder.id,
+        sha256_hash: 'sha_refresh_001',
+        encryption_iv: 'iv_refresh_001',
+        wrapped_dek: 'dek_refresh_001',
+        is_favorite: false,
+        is_deleted: false,
+        current_version: 1,
+      });
+      uploaderDocId = doc.id;
+
+      // Simulate snapshot persistence before page refresh
+      saveVaultSnapshot([folder], [doc]);
+      const hydrated = getCachedVaultSnapshot(viewerId, true);
+      expect(hydrated.folders.some((f) => f.id === folder.id)).toBe(true);
+      expect(hydrated.documents.some((d) => d.id === doc.id)).toBe(true);
+
+      // Logged-in viewer on website with sharedVault=true sees files added by another session/uploader
+      const sharedFolders = await api.getFolders(viewerId, true);
+      const sharedDocs = await api.getDocuments(viewerId, false, true);
+      expect(sharedFolders.some((f) => f.id === folder.id)).toBe(true);
+      expect(sharedDocs.some((d) => d.id === doc.id)).toBe(true);
+    } finally {
+      if (uploaderDocId) await api.purgeDocument(uploaderDocId);
+      if (uploaderFolderId) await api.deleteFolder(uploaderFolderId);
+      saveVaultSnapshot([], []);
+      globalThis.fetch = origFetch;
+      resetCloudCooldown();
     }
   });
 });

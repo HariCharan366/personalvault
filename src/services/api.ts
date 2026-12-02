@@ -63,22 +63,130 @@ function openMetaDb(): Promise<IDBDatabase> {
   });
 }
 
+const MIRROR_STORES = new Set(['folders', 'documents']);
+const META_MIRROR_PREFIX = 'personalvault_meta_mirror_';
+const VAULT_SNAPSHOT_KEY = 'personalvault_vault_snapshot_v1';
+
+function readMirrorStore<T>(storeName: string): T[] {
+  if (!MIRROR_STORES.has(storeName) || typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(`${META_MIRROR_PREFIX}${storeName}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeMirrorStore<T>(storeName: string, items: T[]): void {
+  if (!MIRROR_STORES.has(storeName) || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`${META_MIRROR_PREFIX}${storeName}`, JSON.stringify(items));
+  } catch {
+    // ignore storage quota/security errors
+  }
+}
+
+function upsertMirrorItem<T extends { id?: string }>(storeName: string, item: T): void {
+  if (!MIRROR_STORES.has(storeName) || !item?.id) return;
+  const list = readMirrorStore<T>(storeName);
+  const idx = list.findIndex((entry) => entry.id === item.id);
+  if (idx >= 0) {
+    list[idx] = item;
+  } else {
+    list.unshift(item);
+  }
+  writeMirrorStore(storeName, list);
+}
+
+function deleteMirrorItem(storeName: string, id: string): void {
+  if (!MIRROR_STORES.has(storeName)) return;
+  const list = readMirrorStore<{ id?: string }>(storeName);
+  const filtered = list.filter((entry) => entry.id !== id);
+  if (filtered.length !== list.length) {
+    writeMirrorStore(storeName, filtered);
+  }
+}
+
+/**
+ * Synchronously reads the last known folders & active documents for instant frame-1 hydration on page refresh.
+ */
+export function getCachedVaultSnapshot(
+  userId?: string,
+  sharedVault = true
+): { folders: Folder[]; documents: DocumentItem[] } {
+  const canAccessAll = sharedVault || (userId ? isVaultOwner(userId) : false);
+  const matchesScope = (itemUserId?: string) =>
+    canAccessAll || !userId || itemUserId === userId;
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(VAULT_SNAPSHOT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.folders) && Array.isArray(parsed.documents)) {
+          return {
+            folders: (parsed.folders as Folder[]).filter((f) => matchesScope(f.user_id)),
+            documents: (parsed.documents as DocumentItem[]).filter(
+              (d) => !d.is_deleted && matchesScope(d.user_id)
+            ),
+          };
+        }
+      }
+    } catch {
+      // fall through to mirror store
+    }
+  }
+
+  return {
+    folders: readMirrorStore<Folder>('folders').filter((f) => matchesScope(f.user_id)),
+    documents: readMirrorStore<DocumentItem>('documents').filter(
+      (d) => !d.is_deleted && matchesScope(d.user_id)
+    ),
+  };
+}
+
+/**
+ * Saves a synchronous local snapshot so page reloads preserve displayed vault state immediately.
+ */
+export function saveVaultSnapshot(folders: Folder[], documents: DocumentItem[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      VAULT_SNAPSHOT_KEY,
+      JSON.stringify({
+        folders,
+        documents,
+        updatedAt: new Date().toISOString(),
+      })
+    );
+  } catch {
+    // ignore storage quota/security errors
+  }
+}
+
 async function localGetAll<T>(storeName: string): Promise<T[]> {
   try {
     const db = await openMetaDb();
-    return new Promise((resolve, reject) => {
+    const idbRows = await new Promise<T[]>((resolve, reject) => {
       const tx = db.transaction(storeName, 'readonly');
       const store = tx.objectStore(storeName);
       const req = store.getAll();
       req.onsuccess = () => resolve(req.result as T[]);
       req.onerror = () => reject(req.error);
     });
+    if (idbRows.length > 0) {
+      return idbRows;
+    }
+    return readMirrorStore<T>(storeName);
   } catch {
-    return [];
+    return readMirrorStore<T>(storeName);
   }
 }
 
 async function localPut<T>(storeName: string, item: T): Promise<void> {
+  upsertMirrorItem(storeName, item as T & { id?: string });
   try {
     const db = await openMetaDb();
     return new Promise((resolve, reject) => {
@@ -94,6 +202,7 @@ async function localPut<T>(storeName: string, item: T): Promise<void> {
 }
 
 async function localDelete(storeName: string, id: string): Promise<void> {
+  deleteMirrorItem(storeName, id);
   try {
     const db = await openMetaDb();
     return new Promise((resolve, reject) => {
@@ -272,7 +381,10 @@ export const api = {
     return { ...cloudSyncStatus };
   },
 
-  async syncVaultNow(userId: string): Promise<{
+  async syncVaultNow(
+    userId: string,
+    sharedVault = true
+  ): Promise<{
     cloudHealth: CloudHealthResult;
     foldersCount: number;
     documentsCount: number;
@@ -280,8 +392,9 @@ export const api = {
   }> {
     resetCloudCooldown();
     const cloudHealth = await checkCloudHealth(true);
-    const folders = await this.getFolders(userId);
-    const documents = await this.getDocuments(userId);
+    const folders = await this.getFolders(userId, sharedVault);
+    const documents = await this.getDocuments(userId, false, sharedVault);
+    saveVaultSnapshot(folders, documents);
     const blobSync = cloudHealth.success
       ? await syncLocalFilesToCloud()
       : { synced: 0, failed: 0, unreachable: true };
@@ -491,8 +604,8 @@ export const api = {
   },
 
   // Folders
-  async getFolders(userId: string): Promise<Folder[]> {
-    const isOwner = isVaultOwner(userId);
+  async getFolders(userId: string, sharedVault = false): Promise<Folder[]> {
+    const canAccessAll = isVaultOwner(userId) || sharedVault;
     const PRUNED_DEFAULT_FOLDER_IDS = new Set([
       '11111111-aaaa-bbbb-cccc-111111111111',
       '22222222-aaaa-bbbb-cccc-222222222222',
@@ -517,7 +630,7 @@ export const api = {
     if (isSupabaseConfigured()) {
       try {
         let query = supabase.from('folders').select('*');
-        if (!isOwner) {
+        if (!canAccessAll) {
           query = query.eq('user_id', userId);
         }
         const { data, error } = await query.order('name');
@@ -545,7 +658,7 @@ export const api = {
       if (isPruned(f)) {
         await localDelete('folders', f.id);
         unmarkKnownCloudIds('folders', [f.id]);
-      } else if (cloudOk && knownCloudFolders.has(f.id) && !cloudFolderIds.has(f.id)) {
+      } else if (cloudOk && (canAccessAll || f.user_id === userId) && knownCloudFolders.has(f.id) && !cloudFolderIds.has(f.id)) {
         // Folder was deleted on another device
         await localDelete('folders', f.id);
         unmarkKnownCloudIds('folders', [f.id]);
@@ -557,7 +670,7 @@ export const api = {
     }
 
     const refreshedLocalAll = await localGetAll<Folder>('folders');
-    const local = refreshedLocalAll.filter((f) => (isOwner || f.user_id === userId) && !isPruned(f));
+    const local = refreshedLocalAll.filter((f) => (canAccessAll || f.user_id === userId) && !isPruned(f));
 
     const folderMap = new Map<string, Folder>();
     for (const f of local) folderMap.set(f.id, f);
@@ -653,15 +766,15 @@ export const api = {
   },
 
   // Documents
-  async getDocuments(userId: string, includeDeleted = false): Promise<DocumentItem[]> {
-    const isOwner = isVaultOwner(userId);
+  async getDocuments(userId: string, includeDeleted = false, sharedVault = false): Promise<DocumentItem[]> {
+    const canAccessAll = isVaultOwner(userId) || sharedVault;
     let allCloudDocs: DocumentItem[] = [];
     let cloudOk = false;
 
     if (isSupabaseConfigured()) {
       try {
         let query = supabase.from('documents').select('*');
-        if (!isOwner) {
+        if (!canAccessAll) {
           query = query.eq('user_id', userId);
         }
         const { data, error } = await query.order('created_at', { ascending: false });
@@ -687,7 +800,7 @@ export const api = {
     if (cloudOk) {
       const preLocal = await localGetAll<DocumentItem>('documents');
       for (const d of preLocal) {
-        if ((isOwner || d.user_id === userId) && knownCloudDocs.has(d.id) && !cloudAllIds.has(d.id)) {
+        if ((canAccessAll || d.user_id === userId) && knownCloudDocs.has(d.id) && !cloudAllIds.has(d.id)) {
           // Document was permanently purged on another device
           await localDelete('documents', d.id);
           unmarkKnownCloudIds('documents', [d.id]);
@@ -698,7 +811,7 @@ export const api = {
 
     const all = await localGetAll<DocumentItem>('documents');
     const local = all
-      .filter((d) => isOwner || d.user_id === userId)
+      .filter((d) => canAccessAll || d.user_id === userId)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
     // Merge cloud and local documents (cloud state overrides local cache for consistency)
@@ -726,6 +839,7 @@ export const api = {
         const { data, error } = await supabase.from('documents').select('*').eq('id', id).maybeSingle();
         if (!error && data) {
           recordCloudResult(true);
+          await localPut('documents', data);
           return data;
         }
         if (error) recordCloudResult(false, error.message);

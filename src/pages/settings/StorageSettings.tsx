@@ -76,7 +76,7 @@ export const StorageSettings: React.FC = () => {
     if (!user) return;
     setIsBackingUp(true);
     try {
-      const { payload, serializedJson, missingBlobs } = await exportEncryptedVaultBackup(user.id);
+      const { payload, serializedJson, missingBlobs } = await exportEncryptedVaultBackup(user.id, true);
       const blob = new Blob([serializedJson], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

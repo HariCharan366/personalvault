@@ -266,7 +266,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const newVerifier = await createPinVerifier(newKek, newSalt);
 
       // Re-wrap all user documents with the new KEK!
-      const documents = await api.getDocuments(user.id, true);
+      const documents = await api.getDocuments(user.id, true, true);
       for (const doc of documents) {
         try {
           const [oldWrapIvB64, oldEncDekB64] = doc.wrapped_dek.split(':');

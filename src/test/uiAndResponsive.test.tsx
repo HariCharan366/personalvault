@@ -1,10 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import React from 'react';
-import { BrowserRouter } from 'react-router-dom';
-import { AuthProvider } from '@/contexts/AuthContext';
+import { BrowserRouter, MemoryRouter, Routes, Route } from 'react-router-dom';
+import { AuthProvider, LAST_ACTIVITY_STORAGE_KEY } from '@/contexts/AuthContext';
 import { VaultProvider } from '@/contexts/VaultContext';
 import { ToastProvider } from '@/contexts/ToastContext';
+import { DashboardLayout } from '@/layouts/DashboardLayout';
+import { Documents } from '@/pages/Documents';
+import { saveVaultSnapshot } from '@/services/api';
+import { resetCloudCooldown } from '@/integrations/supabase';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Badge } from '@/components/ui/Badge';
 import { EmptyState } from '@/components/ui/EmptyState';
@@ -75,6 +79,79 @@ describe('UI Components & Responsive Layout Checks', () => {
     );
     expect(screen.getByText('Zero Confidential Files')).toBeInTheDocument();
     expect(screen.getByText('Upload First File')).toBeInTheDocument();
+  });
+
+  it('retains displayed documents and folder filter on refresh before network completes', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    resetCloudCooldown();
+
+    const now = Date.now();
+    const cachedFolder = {
+      id: 'folder_refresh_1',
+      user_id: '9fb3d8c6-106c-4f12-90b3-c8675890036c',
+      name: 'Semester Marks',
+      parent_id: null,
+      color: '#00F5A0',
+      created_at: new Date(now).toISOString(),
+      updated_at: new Date(now).toISOString(),
+    };
+    const cachedDoc = {
+      id: 'doc_refresh_1',
+      user_id: '9fb3d8c6-106c-4f12-90b3-c8675890036c',
+      title: 'Fee Receipt Sem 4',
+      original_filename: 'fee-receipt-sem4.pdf',
+      storage_path: '9fb3d8c6-106c-4f12-90b3-c8675890036c/doc_refresh_1.enc',
+      file_size: 12345,
+      mime_type: 'application/pdf',
+      folder_id: cachedFolder.id,
+      sha256_hash: 'hash_refresh_ui_1',
+      encryption_iv: 'iv_refresh_ui_1',
+      wrapped_dek: 'dek_refresh_ui_1',
+      is_favorite: false,
+      is_deleted: false,
+      current_version: 1,
+      created_at: new Date(now).toISOString(),
+      updated_at: new Date(now).toISOString(),
+    };
+
+    try {
+      localStorage.setItem(
+        'personalvault_demo_session',
+        JSON.stringify({
+          user: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com' },
+          profile: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com', full_name: 'Haricharan' },
+          sessionId: 'sess_refresh_ui',
+        })
+      );
+      localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
+      saveVaultSnapshot([cachedFolder], [cachedDoc]);
+
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[`/documents?folder=${cachedFolder.id}`]}>
+          <ToastProvider>
+            <AuthProvider>
+              <VaultProvider>
+                <Routes>
+                  <Route element={<DashboardLayout />}>
+                    <Route path="/documents" element={<Documents />} />
+                  </Route>
+                </Routes>
+              </VaultProvider>
+            </AuthProvider>
+          </ToastProvider>
+        </MemoryRouter>
+      );
+
+      expect(await screen.findByText('Fee Receipt Sem 4')).toBeInTheDocument();
+      unmount();
+    } finally {
+      localStorage.clear();
+      globalThis.fetch = origFetch;
+      resetCloudCooldown();
+    }
   });
 });
 

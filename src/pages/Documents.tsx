@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useVault } from '@/contexts/VaultContext';
@@ -40,22 +40,51 @@ export const Documents: React.FC = () => {
   const { isUnlocked } = useVault();
   const { showToast } = useToast();
   const { folders, documents, refreshData, isSyncing, searchQuery: globalSearch } = useOutletContext<ContextType>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const updateFilterParam = useCallback(
+    (key: string, value: string, defaultValue = '') => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (!value || value === defaultValue) {
+            next.delete(key);
+          } else {
+            next.set(key, value);
+          }
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(
+    searchParams.get('view') === 'list' ? 'list' : 'grid'
+  );
   const [searchQuery, setSearchQuery] = useState(searchParams.get('q') || globalSearch || '');
+  const prevGlobalSearchRef = useRef(globalSearch);
 
   useEffect(() => {
     const paramQ = searchParams.get('q');
+    if (globalSearch !== prevGlobalSearchRef.current) {
+      prevGlobalSearchRef.current = globalSearch;
+      const nextQ = globalSearch || '';
+      setSearchQuery(nextQ);
+      updateFilterParam('q', nextQ, '');
+      return;
+    }
     if (paramQ !== null) {
       setSearchQuery(paramQ);
-    } else if (typeof globalSearch === 'string') {
-      setSearchQuery(globalSearch);
     }
-  }, [searchParams, globalSearch]);
+  }, [searchParams, globalSearch, updateFilterParam]);
+
   const [selectedFolder, setSelectedFolder] = useState<string>(searchParams.get('folder') || 'all');
-  const [selectedType, setSelectedType] = useState<string>('all');
-  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc'>('date_desc');
+  const [selectedType, setSelectedType] = useState<string>(searchParams.get('type') || 'all');
+  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc'>(
+    (searchParams.get('sort') as any) || 'date_desc'
+  );
 
   // Modal states
   const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
@@ -141,7 +170,10 @@ export const Documents: React.FC = () => {
           </Button>
           <div className="flex items-center p-1 rounded-xl bg-slate-200 dark:bg-obsidian-900 border border-slate-300 dark:border-white/[0.08]">
             <button
-              onClick={() => setViewMode('grid')}
+              onClick={() => {
+                setViewMode('grid');
+                updateFilterParam('view', 'grid', 'grid');
+              }}
               className={`p-1.5 rounded-lg text-xs transition-colors ${
                 viewMode === 'grid'
                   ? 'bg-white dark:bg-obsidian-800 text-emerald-600 dark:text-neon-mint shadow-sm'
@@ -153,7 +185,10 @@ export const Documents: React.FC = () => {
               <LayoutGrid className="w-4 h-4" />
             </button>
             <button
-              onClick={() => setViewMode('list')}
+              onClick={() => {
+                setViewMode('list');
+                updateFilterParam('view', 'list', 'grid');
+              }}
               className={`p-1.5 rounded-lg text-xs transition-colors ${
                 viewMode === 'list'
                   ? 'bg-white dark:bg-obsidian-800 text-emerald-600 dark:text-neon-mint shadow-sm'
@@ -178,7 +213,10 @@ export const Documents: React.FC = () => {
               type="text"
               placeholder="Search by title or tag..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                updateFilterParam('q', e.target.value, '');
+              }}
               className="w-full rounded-xl bg-slate-50 dark:bg-obsidian-900 border border-slate-200 dark:border-white/[0.08] pl-8 pr-3 py-2 text-slate-800 dark:text-slate-200 outline-none focus:border-neon-mint transition-colors"
             />
           </div>
@@ -187,7 +225,10 @@ export const Documents: React.FC = () => {
           <div>
             <select
               value={selectedFolder}
-              onChange={(e) => setSelectedFolder(e.target.value)}
+              onChange={(e) => {
+                setSelectedFolder(e.target.value);
+                updateFilterParam('folder', e.target.value, 'all');
+              }}
               className="w-full rounded-xl bg-slate-50 dark:bg-obsidian-900 border border-slate-200 dark:border-white/[0.08] px-3 py-2 text-slate-800 dark:text-slate-200 outline-none focus:border-neon-mint transition-colors"
             >
               <option value="all">All Folders</option>
@@ -203,7 +244,10 @@ export const Documents: React.FC = () => {
           <div>
             <select
               value={selectedType}
-              onChange={(e) => setSelectedType(e.target.value)}
+              onChange={(e) => {
+                setSelectedType(e.target.value);
+                updateFilterParam('type', e.target.value, 'all');
+              }}
               className="w-full rounded-xl bg-slate-50 dark:bg-obsidian-900 border border-slate-200 dark:border-white/[0.08] px-3 py-2 text-slate-800 dark:text-slate-200 outline-none focus:border-neon-mint transition-colors"
             >
               <option value="all">All File Types</option>
@@ -218,7 +262,11 @@ export const Documents: React.FC = () => {
           <div>
             <select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as any)}
+              onChange={(e) => {
+                const next = e.target.value as any;
+                setSortBy(next);
+                updateFilterParam('sort', next, 'date_desc');
+              }}
               className="w-full rounded-xl bg-slate-50 dark:bg-obsidian-900 border border-slate-200 dark:border-white/[0.08] px-3 py-2 text-slate-800 dark:text-slate-200 outline-none focus:border-neon-mint transition-colors"
             >
               <option value="date_desc">Newest First</option>

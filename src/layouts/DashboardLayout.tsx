@@ -1,15 +1,23 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Outlet, Navigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { TopNav } from '@/components/layout/TopNav';
 import { DocumentUploadModal } from '@/components/documents/DocumentUploadModal';
-import { api } from '@/services/api';
+import { api, getCachedVaultSnapshot, saveVaultSnapshot } from '@/services/api';
 import { syncLocalFilesToCloud } from '@/services/storage';
-import { checkCloudHealth, type CloudHealthResult } from '@/integrations/supabase';
+import {
+  supabase,
+  isSupabaseConfigured,
+  checkCloudHealth,
+  resetCloudCooldown,
+  type CloudHealthResult,
+} from '@/integrations/supabase';
 import { CloudOff, RefreshCw } from 'lucide-react';
 import type { Folder, DocumentItem } from '@/types';
+
+const VAULT_LIVE_SYNC_INTERVAL_MS = 15000;
 
 export const DashboardLayout: React.FC = () => {
   const { user, isLoading } = useAuth();
@@ -18,52 +26,77 @@ export const DashboardLayout: React.FC = () => {
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
-  const [folders, setFolders] = useState<Folder[]>([]);
-  const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  const [storageUsedBytes, setStorageUsedBytes] = useState<number>(0);
+  const [folders, setFolders] = useState<Folder[]>(() => getCachedVaultSnapshot(user?.id, true).folders);
+  const [documents, setDocuments] = useState<DocumentItem[]>(() => getCachedVaultSnapshot(user?.id, true).documents);
+  const [storageUsedBytes, setStorageUsedBytes] = useState<number>(() =>
+    getCachedVaultSnapshot(user?.id, true).documents.reduce((acc, d) => acc + (d.file_size || 0), 0)
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [cloudHealth, setCloudHealth] = useState<CloudHealthResult | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
+  const hasHydratedForUserRef = useRef<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    if (!user) return;
-    setIsSyncing(true);
-    try {
-      const [flds, docs, health] = await Promise.all([
-        api.getFolders(user.id),
-        api.getDocuments(user.id),
-        checkCloudHealth(),
-      ]);
-      setFolders(flds);
-      setDocuments(docs);
-      setCloudHealth(health);
+  const applyVaultData = useCallback((flds: Folder[], docs: DocumentItem[]) => {
+    setFolders(flds);
+    setDocuments(docs);
+    setStorageUsedBytes(docs.reduce((acc, d) => acc + (d.file_size || 0), 0));
+    saveVaultSnapshot(flds, docs);
+  }, []);
 
-      const totalBytes = docs.reduce((acc, d) => acc + (d.file_size || 0), 0);
-      setStorageUsedBytes(totalBytes);
+  const loadData = useCallback(
+    async (options?: { silent?: boolean; forceFresh?: boolean }) => {
+      if (!user) return;
 
-      if (health.success) {
-        syncLocalFilesToCloud().catch(() => {});
+      // Immediately hydrate cached vault state for this user before async network calls
+      if (hasHydratedForUserRef.current !== user.id) {
+        hasHydratedForUserRef.current = user.id;
+        const snapshot = getCachedVaultSnapshot(user.id, true);
+        if (snapshot.folders.length > 0 || snapshot.documents.length > 0) {
+          applyVaultData(snapshot.folders, snapshot.documents);
+        }
       }
-    } catch (e) {
-      console.error('Error loading vault data:', e);
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [user]);
+
+      if (options?.forceFresh) {
+        resetCloudCooldown();
+      }
+      if (!options?.silent) {
+        setIsSyncing(true);
+      }
+
+      try {
+        const [flds, docs, health] = await Promise.all([
+          api.getFolders(user.id, true),
+          api.getDocuments(user.id, false, true),
+          checkCloudHealth(),
+        ]);
+        applyVaultData(flds, docs);
+        setCloudHealth(health);
+
+        if (health.success) {
+          syncLocalFilesToCloud().catch(() => {});
+        }
+      } catch (e) {
+        console.error('Error loading vault data:', e);
+      } finally {
+        if (!options?.silent) {
+          setIsSyncing(false);
+        }
+      }
+    },
+    [user, applyVaultData]
+  );
 
   const handleRetrySync = async () => {
     if (!user || isSyncing) return;
     setIsSyncing(true);
     try {
-      const res = await api.syncVaultNow(user.id);
+      const res = await api.syncVaultNow(user.id, true);
       setCloudHealth(res.cloudHealth);
       const [flds, docs] = await Promise.all([
-        api.getFolders(user.id),
-        api.getDocuments(user.id),
+        api.getFolders(user.id, true),
+        api.getDocuments(user.id, false, true),
       ]);
-      setFolders(flds);
-      setDocuments(docs);
-      setStorageUsedBytes(docs.reduce((acc, d) => acc + (d.file_size || 0), 0));
+      applyVaultData(flds, docs);
 
       if (res.cloudHealth.success) {
         showToast('success', 'Cloud Synced', `Loaded ${docs.length} file(s) and ${flds.length} folder(s) from Supabase.`);
@@ -76,8 +109,75 @@ export const DashboardLayout: React.FC = () => {
   };
 
   useEffect(() => {
-    loadData();
-  }, [loadData, location.pathname]);
+    if (!user) {
+      hasHydratedForUserRef.current = null;
+      return;
+    }
+    loadData({ forceFresh: true });
+  }, [user, loadData, location.pathname]);
+
+  // Live cross-device & multi-session synchronization while logged in
+  useEffect(() => {
+    if (!user) return;
+
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSilentSync = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        loadData({ silent: true, forceFresh: true });
+      }, 250);
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      loadData({ silent: true, forceFresh: true });
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('online', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const pollId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      loadData({ silent: true });
+    }, VAULT_LIVE_SYNC_INTERVAL_MS);
+
+    let realtimeChannel: any = null;
+    if (isSupabaseConfigured() && typeof supabase.channel === 'function') {
+      try {
+        realtimeChannel = supabase
+          .channel('personalvault-live-sync')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'documents' },
+            scheduleSilentSync
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'folders' },
+            scheduleSilentSync
+          )
+          .subscribe();
+      } catch (err) {
+        console.warn('Realtime subscription unavailable, falling back to background polling:', err);
+      }
+    }
+
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.clearInterval(pollId);
+      if (realtimeChannel && typeof supabase.removeChannel === 'function') {
+        try {
+          supabase.removeChannel(realtimeChannel);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    };
+  }, [user, loadData]);
 
   if (isLoading) {
     return (
@@ -143,7 +243,7 @@ export const DashboardLayout: React.FC = () => {
               </div>
             </div>
           )}
-          <Outlet context={{ refreshData: loadData, isSyncing, searchQuery, folders, documents, onOpenUpload: () => setUploadModalOpen(true) }} />
+          <Outlet context={{ refreshData: () => loadData({ forceFresh: true }), isSyncing, searchQuery, folders, documents, onOpenUpload: () => setUploadModalOpen(true) }} />
         </main>
       </div>
 
@@ -153,7 +253,7 @@ export const DashboardLayout: React.FC = () => {
         onClose={() => setUploadModalOpen(false)}
         folders={folders}
         currentFolderId={location.pathname.startsWith('/folders') ? new URLSearchParams(location.search).get('id') : null}
-        onUploadComplete={loadData}
+        onUploadComplete={() => loadData({ forceFresh: true })}
       />
     </div>
   );

@@ -40,7 +40,7 @@ export const Dashboard: React.FC = () => {
       setRecentActivities(logs.slice(0, 6));
     }
     loadActivity();
-  }, [user]);
+  }, [user, documents.length, folders.length]);
 
   const handleActivityClick = async (act: ActivityLog) => {
     if (act.entity_type === 'document' && act.entity_id) {
