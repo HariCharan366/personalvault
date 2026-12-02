@@ -35,6 +35,7 @@ export const DashboardLayout: React.FC = () => {
   const [cloudHealth, setCloudHealth] = useState<CloudHealthResult | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const hasHydratedForUserRef = useRef<string | null>(null);
+  const cloudRetryCountRef = useRef(0);
 
   const applyVaultData = useCallback((flds: Folder[], docs: DocumentItem[]) => {
     setFolders(flds);
@@ -69,7 +70,10 @@ export const DashboardLayout: React.FC = () => {
           api.getDocuments(user.id, false, true),
           checkCloudHealth(),
         ]);
-        applyVaultData(flds, docs);
+        const cloudReachable = health.success || api.getCloudSyncStatus().reachable;
+        if (flds.length > 0 || docs.length > 0 || cloudReachable) {
+          applyVaultData(flds, docs);
+        }
         setCloudHealth(health);
 
         if (health.success) {
@@ -178,6 +182,23 @@ export const DashboardLayout: React.FC = () => {
       }
     };
   }, [user, loadData]);
+
+  // Automatic quick retry when waking up after inactivity if initial cloud check hit transient failure
+  useEffect(() => {
+    if (!user || !cloudHealth || cloudHealth.success || cloudHealth.state === 'not_configured') {
+      cloudRetryCountRef.current = 0;
+      return;
+    }
+    if (cloudRetryCountRef.current >= 3) return;
+
+    cloudRetryCountRef.current += 1;
+    const retryTimer = window.setTimeout(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      loadData({ silent: true, forceFresh: true });
+    }, 2500);
+
+    return () => window.clearTimeout(retryTimer);
+  }, [user, cloudHealth, loadData]);
 
   if (isLoading) {
     return (

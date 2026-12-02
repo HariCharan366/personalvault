@@ -16,6 +16,35 @@ function isCloudCooldownActive(): boolean {
   return lastCloudFailureAt > 0 && Date.now() - lastCloudFailureAt < CLOUD_OFFLINE_COOLDOWN_MS;
 }
 
+function clearStaleSupabaseTokens(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('sb-') && key.endsWith('-auth-token')) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+function getHeaderValue(headers: HeadersInit | undefined, name: string): string | null {
+  if (!headers) return null;
+  if (headers instanceof Headers) {
+    return headers.get(name);
+  }
+  const lower = name.toLowerCase();
+  if (Array.isArray(headers)) {
+    const found = headers.find(([k]) => k.toLowerCase() === lower);
+    return found ? found[1] : null;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return String(v);
+  }
+  return null;
+}
+
 const resilientFetch: typeof fetch = async (input, init) => {
   if (isCloudCooldownActive()) {
     throw new TypeError('Failed to fetch: cloud server recently unreachable');
@@ -52,6 +81,33 @@ const resilientFetch: typeof fetch = async (input, init) => {
       fetch(input, { ...init, signal: controller.signal }),
       timeoutPromise,
     ]);
+
+    // Recover transparently if an inactive session left an expired/revoked user JWT in Authorization
+    if (
+      response.status === 401 &&
+      !urlStr.includes('/auth/v1/') &&
+      isSupabaseConfigured()
+    ) {
+      const authHeader =
+        getHeaderValue(init?.headers, 'Authorization') ||
+        (input instanceof Request ? input.headers.get('Authorization') : null);
+      const anonBearer = `Bearer ${supabaseAnonKey}`;
+      if (authHeader && authHeader !== anonBearer) {
+        clearStaleSupabaseTokens();
+        const retryHeaders = new Headers(
+          init?.headers || (input instanceof Request ? input.headers : undefined)
+        );
+        retryHeaders.set('Authorization', anonBearer);
+        retryHeaders.set('apikey', supabaseAnonKey);
+        const retryResponse = await Promise.race([
+          fetch(input, { ...init, headers: retryHeaders, signal: controller.signal }),
+          timeoutPromise,
+        ]);
+        lastCloudFailureAt = 0;
+        return retryResponse;
+      }
+    }
+
     lastCloudFailureAt = 0;
     return response;
   } catch (err) {

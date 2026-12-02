@@ -88,6 +88,24 @@ function writeMirrorStore<T>(storeName: string, items: T[]): void {
   }
 }
 
+function removeSnapshotItem(storeName: string, id: string): void {
+  if (!MIRROR_STORES.has(storeName) || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(VAULT_SNAPSHOT_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.folders) || !Array.isArray(parsed.documents)) return;
+    if (storeName === 'folders') {
+      parsed.folders = parsed.folders.filter((f: { id?: string }) => f.id !== id);
+    } else {
+      parsed.documents = parsed.documents.filter((d: { id?: string }) => d.id !== id);
+    }
+    localStorage.setItem(VAULT_SNAPSHOT_KEY, JSON.stringify(parsed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function upsertMirrorItem<T extends { id?: string }>(storeName: string, item: T): void {
   if (!MIRROR_STORES.has(storeName) || !item?.id) return;
   const list = readMirrorStore<T>(storeName);
@@ -98,6 +116,9 @@ function upsertMirrorItem<T extends { id?: string }>(storeName: string, item: T)
     list.unshift(item);
   }
   writeMirrorStore(storeName, list);
+  if (storeName === 'documents' && (item as { is_deleted?: boolean }).is_deleted) {
+    removeSnapshotItem('documents', item.id);
+  }
 }
 
 function deleteMirrorItem(storeName: string, id: string): void {
@@ -107,6 +128,7 @@ function deleteMirrorItem(storeName: string, id: string): void {
   if (filtered.length !== list.length) {
     writeMirrorStore(storeName, filtered);
   }
+  removeSnapshotItem(storeName, id);
 }
 
 /**
@@ -676,6 +698,15 @@ export const api = {
     for (const f of local) folderMap.set(f.id, f);
     for (const f of cloudFolders) folderMap.set(f.id, f);
 
+    if (!cloudOk) {
+      const snapshotFolders = getCachedVaultSnapshot(userId, canAccessAll).folders;
+      for (const sf of snapshotFolders) {
+        if (!isPruned(sf) && !folderMap.has(sf.id)) {
+          folderMap.set(sf.id, sf);
+        }
+      }
+    }
+
     const combined = Array.from(folderMap.values()).sort((a, b) => a.name.localeCompare(b.name));
 
     // Sync local-only folders to Supabase (root folders first via ancestor chain)
@@ -818,6 +849,17 @@ export const api = {
     const docMap = new Map<string, DocumentItem>();
     for (const d of local) docMap.set(d.id, d);
     for (const d of allCloudDocs) docMap.set(d.id, d);
+
+    if (!cloudOk && !includeDeleted) {
+      const knownLocalIds = new Set(all.map((d) => d.id));
+      const snapshotDocs = getCachedVaultSnapshot(userId, canAccessAll).documents;
+      for (const sd of snapshotDocs) {
+        if (!knownLocalIds.has(sd.id) && !docMap.has(sd.id)) {
+          docMap.set(sd.id, sd);
+        }
+      }
+    }
+
     const combined = Array.from(docMap.values())
       .filter((d) => includeDeleted || !d.is_deleted)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());

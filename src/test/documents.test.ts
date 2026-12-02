@@ -347,5 +347,81 @@ describe('Document Management Lifecycle & Storage Operations', () => {
       resetCloudCooldown();
     }
   });
+
+  it('recovers from 401 stale Supabase auth token and falls back to saved vault snapshot when offline', async () => {
+    const origFetch = globalThis.fetch;
+    resetCloudCooldown();
+
+    const fallbackDoc = {
+      id: 'doc_offline_snapshot_only_1',
+      user_id: 'usr_snapshot_owner',
+      title: 'Snapshot Protected Document',
+      original_filename: 'protected.pdf',
+      storage_path: 'usr_snapshot_owner/doc_offline_snapshot_only_1.enc',
+      file_size: 2048,
+      mime_type: 'application/pdf',
+      folder_id: null,
+      sha256_hash: 'sha_snap_1',
+      encryption_iv: 'iv_snap_1',
+      wrapped_dek: 'dek_snap_1',
+      is_favorite: false,
+      is_deleted: false,
+      current_version: 1,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    try {
+      // 1. Even if IDB has no entries and cloud is offline, snapshot protects files from vanishing
+      localStorage.clear();
+      saveVaultSnapshot([], [fallbackDoc]);
+      globalThis.fetch = async () => {
+        throw new TypeError('Failed to fetch');
+      };
+      const offlineDocs = await api.getDocuments('usr_fresh_device_login', false, true);
+      expect(offlineDocs.some((d) => d.id === fallbackDoc.id)).toBe(true);
+
+      // 2. Stale revoked/invalid Bearer token returning 401 triggers local token clear + anon retry
+      localStorage.setItem(
+        'sb-nkdhdhbvtvhodiddqmll-auth-token',
+        JSON.stringify({
+          access_token: 'revoked.stale.jwt',
+          refresh_token: 'revoked_refresh',
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          token_type: 'bearer',
+          user: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c' },
+        })
+      );
+
+      let restCalls = 0;
+      globalThis.fetch = async (_input, init) => {
+        restCalls++;
+        const auth =
+          init?.headers instanceof Headers
+            ? init.headers.get('Authorization')
+            : (init?.headers as Record<string, string> | undefined)?.['Authorization'] ||
+              (init?.headers as Record<string, string> | undefined)?.['authorization'];
+        if (auth === 'Bearer revoked.stale.jwt') {
+          return new Response(JSON.stringify({ code: 'PGRST301', message: 'JWT expired' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify([{ id: 'doc_1' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+
+      const health = await checkCloudHealth(true);
+      expect(health.state).toBe('connected');
+      expect(health.success).toBe(true);
+      expect(restCalls).toBeGreaterThanOrEqual(1);
+    } finally {
+      localStorage.clear();
+      globalThis.fetch = origFetch;
+      resetCloudCooldown();
+    }
+  });
 });
 

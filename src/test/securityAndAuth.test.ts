@@ -228,5 +228,60 @@ describe('Security, Login History & User Isolation', () => {
       localStorage.clear();
     }
   });
+
+  it('allows immediate re-login after inactive session expiry without losing the new session', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    localStorage.clear();
+
+    const Probe: React.FC = () => {
+      const { user, isLoading, sessionExpiredMessage, signIn } = useAuth();
+      if (isLoading) return React.createElement('div', null, 'loading');
+      return React.createElement(
+        'div',
+        null,
+        React.createElement(
+          'span',
+          null,
+          user ? `signed-in:${user.email}` : `signed-out:${sessionExpiredMessage || ''}`
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              void signIn(VAULT_MASTER_PASSWORD);
+            },
+          },
+          'ReUnlock'
+        )
+      );
+    };
+
+    try {
+      localStorage.setItem(
+        'personalvault_demo_session',
+        JSON.stringify({
+          user: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com' },
+          profile: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com', full_name: 'Haricharan' },
+          sessionId: 'sess_expired_before_relogin',
+        })
+      );
+      localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(Date.now() - AUTO_LOGOUT_MS - 5000));
+
+      const view = render(React.createElement(AuthProvider, null, React.createElement(Probe)));
+      expect(await screen.findByText(/signed-out:Session ended automatically after 5 minutes/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'ReUnlock' }));
+      expect(await screen.findByText('signed-in:panduhari718@gmail.com')).toBeInTheDocument();
+
+      view.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+      localStorage.clear();
+    }
+  });
 });
 

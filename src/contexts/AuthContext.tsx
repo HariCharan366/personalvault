@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState, useRef, useCallback } from 'react';
-import { supabase, isSupabaseConfigured } from '@/integrations/supabase';
+import { supabase, isSupabaseConfigured, resetCloudCooldown } from '@/integrations/supabase';
 import { api } from '@/services/api';
 import { detectDeviceInfo, fetchIpAndLocation } from '@/utils/device';
 import type { Profile, ActiveSession } from '@/types';
@@ -73,6 +73,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null);
 
   const isSigningOutRef = useRef(false);
+  const isSigningInRef = useRef(false);
+  const authEpochRef = useRef(0);
   const userRef = useRef<AuthUser | null>(null);
   const sessionIdRef = useRef<string | null>(null);
 
@@ -87,6 +89,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const performSignOut = useCallback(async (reason?: string, isAutoLogout = false) => {
     if (isSigningOutRef.current) return;
     isSigningOutRef.current = true;
+    const signOutEpoch = ++authEpochRef.current;
 
     try {
       const activeUser = userRef.current;
@@ -94,10 +97,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const sessId = sessionIdRef.current || localStorage.getItem('personalvault_current_session_id');
       const logoutReason = reason || (isAutoLogout ? 'Auto-logout after 5 minutes of inactivity' : 'User logged out');
 
-      // Clear local session state right away so UI navigates immediately
+      // Clear local session & local Supabase JWT immediately so subsequent logins never race or revoke globally
       localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
       localStorage.removeItem('personalvault_current_session_id');
       localStorage.removeItem(LAST_ACTIVITY_STORAGE_KEY);
+      if (isSupabaseConfigured()) {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      }
+
+      if (authEpochRef.current !== signOutEpoch) return;
+
       setUser(null);
       setProfile(null);
       setCurrentSessionId(null);
@@ -108,37 +117,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setSessionExpiredMessage(null);
       }
 
-      if (userId) {
-        const device = detectDeviceInfo();
-        if (sessId) {
-          await api.recordLogout(sessId, logoutReason).catch(() => {});
-          await api.logActivity({
-            user_id: userId,
-            action: isAutoLogout ? 'auto_logout' : 'logout',
-            entity_type: 'auth',
-            entity_id: sessId,
-            entity_name: device.deviceName,
-          }).catch(() => {});
-          await api.revokeSession(sessId).catch(() => {});
-        }
-        try {
-          const allSessions = await api.getActiveSessions(userId);
-          for (const s of allSessions) {
-            if (s.id === sessId || s.is_current || s.device_name === device.deviceName) {
-              await api.revokeSession(s.id).catch(() => {});
-            }
-          }
-        } catch (e) {
-          console.warn('Error cleaning up sessions on logout:', e);
-        }
-      }
+      // Release guard right after local session cleanup so an immediate re-login is never blocked
+      isSigningOutRef.current = false;
 
-      if (isSupabaseConfigured()) {
-        try {
-          await supabase.auth.signOut();
-        } catch (e) {
-          console.error('Sign out error:', e);
-        }
+      if (userId) {
+        void (async () => {
+          const device = detectDeviceInfo();
+          if (sessId) {
+            await api.recordLogout(sessId, logoutReason).catch(() => {});
+            await api.logActivity({
+              user_id: userId,
+              action: isAutoLogout ? 'auto_logout' : 'logout',
+              entity_type: 'auth',
+              entity_id: sessId,
+              entity_name: device.deviceName,
+            }).catch(() => {});
+            await api.revokeSession(sessId).catch(() => {});
+          }
+          try {
+            const allSessions = await api.getActiveSessions(userId);
+            for (const s of allSessions) {
+              if (s.id === sessId || s.is_current || s.device_name === device.deviceName) {
+                await api.revokeSession(s.id).catch(() => {});
+              }
+            }
+          } catch (e) {
+            console.warn('Error cleaning up sessions on logout:', e);
+          }
+        })();
       }
     } finally {
       isSigningOutRef.current = false;
@@ -159,7 +165,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setSessionExpiredMessage('Session ended automatically after 5 minutes of inactivity.');
         }
         if (isSupabaseConfigured()) {
-          await supabase.auth.signOut().catch(() => {});
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
         }
         return true;
       }
@@ -251,6 +257,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isSupabaseConfigured()) {
       const { data: sub } = supabase.auth.onAuthStateChange(async (event, session) => {
         if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
+          if (isSigningInRef.current) {
+            return;
+          }
           if (isSessionExpired(readLastActivityTimestamp())) {
             return;
           }
@@ -276,6 +285,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             // ignore storage write error
           }
         } else if (event === 'SIGNED_OUT') {
+          if (isSigningInRef.current) {
+            return;
+          }
           const hasValidCachedSession =
             Boolean(localStorage.getItem(LOCAL_STORAGE_AUTH_KEY)) &&
             !isSessionExpired(readLastActivityTimestamp());
@@ -389,148 +401,187 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     emailOrPassword: string,
     maybePassword?: string
   ): Promise<{ success: boolean; error?: string }> => {
-    const device = detectDeviceInfo();
-    const { ip, location } = await fetchIpAndLocation();
-    const sessionId = crypto.randomUUID();
+    authEpochRef.current += 1;
+    isSigningOutRef.current = false;
+    isSigningInRef.current = true;
+    resetCloudCooldown();
 
-    let email = DEFAULT_VAULT_EMAIL;
-    let password = emailOrPassword;
+    try {
+      const device = detectDeviceInfo();
+      const sessionId = crypto.randomUUID();
 
-    if (typeof maybePassword === 'string') {
-      email = emailOrPassword || DEFAULT_VAULT_EMAIL;
-      password = maybePassword;
-    }
+      let email = DEFAULT_VAULT_EMAIL;
+      let password = emailOrPassword;
 
-    // Require master password Haricharan@2008
-    if (password !== VAULT_MASTER_PASSWORD) {
-      await api.recordLogin({
-        user_id: '9fb3d8c6-106c-4f12-90b3-c8675890036c',
-        status: 'Failed',
-        timestamp: new Date().toISOString(),
-        ip_address: ip,
-        browser: device.browser,
-        browser_version: device.browserVersion,
-        os: device.os,
-        device_type: device.deviceType,
-        approximate_location: location,
-        session_id: sessionId,
-      });
-      return { success: false, error: 'Incorrect master password. Access denied.' };
-    }
+      if (typeof maybePassword === 'string') {
+        email = emailOrPassword || DEFAULT_VAULT_EMAIL;
+        password = maybePassword;
+      }
 
-    const finalizeSession = async (
-      authUser: AuthUser,
-      userProfile: Profile | null
-    ): Promise<void> => {
-      writeLastActivityTimestamp();
-      setSessionExpiredMessage(null);
-      setUser(authUser);
-      setProfile(userProfile);
-      setCurrentSessionId(sessionId);
-      localStorage.setItem('personalvault_current_session_id', sessionId);
-      localStorage.setItem(
-        LOCAL_STORAGE_AUTH_KEY,
-        JSON.stringify({ user: authUser, profile: userProfile, sessionId })
-      );
+      // Require master password Haricharan@2008
+      if (password !== VAULT_MASTER_PASSWORD) {
+        void (async () => {
+          const { ip, location } = await fetchIpAndLocation().catch(() => ({
+            ip: '127.0.0.1 (Local)',
+            location: 'Local / Private Network',
+          }));
+          await api
+            .recordLogin({
+              user_id: '9fb3d8c6-106c-4f12-90b3-c8675890036c',
+              status: 'Failed',
+              timestamp: new Date().toISOString(),
+              ip_address: ip,
+              browser: device.browser,
+              browser_version: device.browserVersion,
+              os: device.os,
+              device_type: device.deviceType,
+              approximate_location: location,
+              session_id: sessionId,
+            })
+            .catch(() => {});
+        })();
+        return { success: false, error: 'Incorrect master password. Access denied.' };
+      }
 
-      // Invalidate previous session entries for this same device
-      try {
-        const prev = await api.getActiveSessions(authUser.id);
-        for (const s of prev) {
-          if (s.device_name === device.deviceName || s.ip_address === ip) {
-            await api.revokeSession(s.id);
+      const finalizeSession = (
+        authUser: AuthUser,
+        userProfile: Profile | null
+      ): void => {
+        resetCloudCooldown();
+        writeLastActivityTimestamp();
+        setSessionExpiredMessage(null);
+        setUser(authUser);
+        setProfile(userProfile);
+        setCurrentSessionId(sessionId);
+        localStorage.setItem('personalvault_current_session_id', sessionId);
+        try {
+          localStorage.setItem(
+            LOCAL_STORAGE_AUTH_KEY,
+            JSON.stringify({ user: authUser, profile: userProfile, sessionId })
+          );
+        } catch {
+          // ignore storage write error
+        }
+
+        // Run session & audit telemetry in background so login unlocks dashboard immediately without network blocking
+        void (async () => {
+          try {
+            const { ip, location } = await fetchIpAndLocation().catch(() => ({
+              ip: '127.0.0.1 (Local)',
+              location: 'Local / Private Network',
+            }));
+
+            try {
+              const prev = await api.getActiveSessions(authUser.id);
+              for (const s of prev) {
+                if (s.device_name === device.deviceName || s.ip_address === ip) {
+                  await api.revokeSession(s.id).catch(() => {});
+                }
+              }
+            } catch {
+              // ignore session cleanup error
+            }
+
+            await api
+              .recordLogin({
+                user_id: authUser.id,
+                status: 'Success',
+                timestamp: new Date().toISOString(),
+                ip_address: ip,
+                browser: device.browser,
+                browser_version: device.browserVersion,
+                os: device.os,
+                device_type: device.deviceType,
+                approximate_location: location,
+                session_id: sessionId,
+              })
+              .catch(() => {});
+
+            const activeSession: ActiveSession = {
+              id: sessionId,
+              user_id: authUser.id,
+              session_token_hash: sessionId,
+              ip_address: ip,
+              device_name: device.deviceName,
+              browser: device.browser,
+              os: device.os,
+              location,
+              is_current: true,
+              last_active_at: new Date().toISOString(),
+              created_at: new Date().toISOString(),
+            };
+            await api.upsertActiveSession(activeSession).catch(() => {});
+
+            await api
+              .logActivity({
+                user_id: authUser.id,
+                action: 'login_success',
+                entity_type: 'auth',
+                entity_id: sessionId,
+                entity_name: device.deviceName,
+                ip_address: ip,
+                device: device.deviceName,
+              })
+              .catch(() => {});
+          } catch {
+            // ignore background telemetry errors
           }
-        }
-      } catch {
-        // ignore session cleanup error
-      }
-
-      await api.recordLogin({
-        user_id: authUser.id,
-        status: 'Success',
-        timestamp: new Date().toISOString(),
-        ip_address: ip,
-        browser: device.browser,
-        browser_version: device.browserVersion,
-        os: device.os,
-        device_type: device.deviceType,
-        approximate_location: location,
-        session_id: sessionId,
-      });
-
-      const activeSession: ActiveSession = {
-        id: sessionId,
-        user_id: authUser.id,
-        session_token_hash: sessionId,
-        ip_address: ip,
-        device_name: device.deviceName,
-        browser: device.browser,
-        os: device.os,
-        location,
-        is_current: true,
-        last_active_at: new Date().toISOString(),
-        created_at: new Date().toISOString(),
+        })();
       };
-      await api.upsertActiveSession(activeSession);
 
-      await api.logActivity({
-        user_id: authUser.id,
-        action: 'login_success',
-        entity_type: 'auth',
-        entity_id: sessionId,
-        entity_name: device.deviceName,
-        ip_address: ip,
-        device: device.deviceName,
-      });
-    };
-
-    if (isSupabaseConfigured()) {
-      try {
-        const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-        if (!error && data?.user) {
-          const u: AuthUser = {
-            id: data.user.id,
-            email: data.user.email || email,
-            user_metadata: data.user.user_metadata,
-          };
-          const prof = await api.getProfile(u.id);
-          await finalizeSession(u, prof);
-          return { success: true };
+      if (isSupabaseConfigured()) {
+        try {
+          const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+          if (!error && data?.user) {
+            const u: AuthUser = {
+              id: data.user.id,
+              email: data.user.email || email,
+              user_metadata: data.user.user_metadata,
+            };
+            const prof = await api.getProfile(u.id).catch(() => null);
+            finalizeSession(u, prof);
+            return { success: true };
+          }
+          // Ensure no stale expired JWT from an inactive session remains in storage
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+        } catch (err: any) {
+          console.warn('Supabase auth fallback to local vault session:', err);
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
         }
-      } catch (err: any) {
-        console.warn('Supabase auth fallback to local vault session:', err);
       }
-    }
 
-    // Authenticated fallback session for Haricharan when Supabase is offline/unreachable
-    const localUserId = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
-    const mockUser: AuthUser = {
-      id: localUserId,
-      email: DEFAULT_VAULT_EMAIL,
-      user_metadata: { full_name: DEFAULT_VAULT_NAME },
-    };
-
-    let prof = await api.getProfile(localUserId);
-    if (!prof) {
-      prof = {
+      // Authenticated fallback session for Haricharan when Supabase auth is offline or unreachable
+      const localUserId = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
+      const mockUser: AuthUser = {
         id: localUserId,
         email: DEFAULT_VAULT_EMAIL,
-        full_name: DEFAULT_VAULT_NAME,
-        avatar_url: null,
-        two_factor_enabled: false,
-        storage_quota_bytes: 5368709120,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+        user_metadata: { full_name: DEFAULT_VAULT_NAME },
       };
-      await api.updateProfile(prof);
-    } else if (prof.email !== DEFAULT_VAULT_EMAIL || prof.full_name !== DEFAULT_VAULT_NAME) {
-      prof.email = DEFAULT_VAULT_EMAIL;
-      prof.full_name = DEFAULT_VAULT_NAME;
-      await api.updateProfile(prof);
-    }
 
-    await finalizeSession(mockUser, prof);
-    return { success: true };
+      let prof = await api.getProfile(localUserId).catch(() => null);
+      if (!prof) {
+        prof = {
+          id: localUserId,
+          email: DEFAULT_VAULT_EMAIL,
+          full_name: DEFAULT_VAULT_NAME,
+          avatar_url: null,
+          two_factor_enabled: false,
+          storage_quota_bytes: 5368709120,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        await api.updateProfile(prof).catch(() => {});
+      } else if (prof.email !== DEFAULT_VAULT_EMAIL || prof.full_name !== DEFAULT_VAULT_NAME) {
+        prof.email = DEFAULT_VAULT_EMAIL;
+        prof.full_name = DEFAULT_VAULT_NAME;
+        await api.updateProfile(prof).catch(() => {});
+      }
+
+      finalizeSession(mockUser, prof);
+      return { success: true };
+    } finally {
+      isSigningInRef.current = false;
+    }
   };
 
   const signUp = async (
