@@ -2,7 +2,10 @@ import { describe, it, expect } from 'vitest';
 import { api } from '@/services/api';
 import { uploadEncryptedFile, downloadEncryptedFile, deleteEncryptedFile } from '@/services/storage';
 import { calculateSha256 } from '@/services/crypto';
+import { exportEncryptedVaultBackup, importEncryptedVaultBackup } from '@/services/backup';
 import { checkCloudHealth } from '@/integrations/supabase';
+// @ts-expect-error keepalive.js is plain ESM Vercel serverless handler
+import keepaliveHandler from '../../api/keepalive.js';
 
 // Polyfill indexedDB in jsdom environment if needed
 import 'fake-indexeddb/auto';
@@ -189,6 +192,91 @@ describe('Document Management Lifecycle & Storage Operations', () => {
     expect(health.success).toBe(false);
     expect(['unreachable', 'not_configured', 'error']).toContain(health.state);
     expect(health.message.length).toBeGreaterThan(10);
+  });
+
+  it('exports and restores an encrypted .pvault backup preserving folders and ciphertext', async () => {
+    const backupUser = 'usr_backup_test_999';
+    const root = await api.createFolder({
+      user_id: backupUser,
+      name: 'Important Archive',
+      parent_id: null,
+      color: '#00F5A0',
+    });
+    const cipherBytes = new TextEncoder().encode('Ciphertext-AES-GCM-Payload');
+    const up = await uploadEncryptedFile(backupUser, 'backup_doc_01', cipherBytes.buffer);
+    const createdDoc = await api.createDocument({
+      user_id: backupUser,
+      title: 'Archive Certificate',
+      original_filename: 'certificate.pdf',
+      storage_path: up.storagePath,
+      file_size: 2048,
+      mime_type: 'application/pdf',
+      folder_id: root.id,
+      sha256_hash: 'hash_cert_01',
+      encryption_iv: 'iv_cert_01',
+      wrapped_dek: 'dek_cert_01',
+      is_favorite: false,
+      is_deleted: false,
+      current_version: 1,
+    });
+
+    const exported = await exportEncryptedVaultBackup(backupUser);
+    expect(exported.missingBlobs).toBe(0);
+    expect(exported.payload.folders.some((f) => f.id === root.id)).toBe(true);
+    expect(exported.payload.documents.some((d) => d.metadata.id === createdDoc.id)).toBe(true);
+
+    // Purge original copy and restore into a fresh user locker
+    await api.purgeDocument(createdDoc.id);
+    await api.deleteFolder(root.id);
+
+    const restoreUser = 'usr_restore_target_777';
+    const restored = await importEncryptedVaultBackup(restoreUser, exported.serializedJson);
+    expect(restored.foldersImported).toBe(1);
+    expect(restored.documentsImported).toBe(1);
+    expect(restored.blobsImported).toBe(1);
+
+    const restoredFolders = await api.getFolders(restoreUser);
+    const restoredDocs = await api.getDocuments(restoreUser);
+    expect(restoredFolders.some((f) => f.name === 'Important Archive')).toBe(true);
+    expect(restoredDocs.some((d) => d.title === 'Archive Certificate')).toBe(true);
+
+    const dl = await downloadEncryptedFile(up.storagePath);
+    expect(new TextDecoder().decode(dl.data!)).toBe('Ciphertext-AES-GCM-Payload');
+  });
+
+  it('keepalive serverless handler reports health status cleanly', async () => {
+    const origUrl = process.env.VITE_SUPABASE_URL;
+    const origKey = process.env.VITE_SUPABASE_ANON_KEY;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.VITE_SUPABASE_URL = 'https://example.supabase.co';
+      process.env.VITE_SUPABASE_ANON_KEY = 'sb_publishable_test_key_1234567890123456';
+      globalThis.fetch = async () => new Response('[]', { status: 200 });
+
+      let statusCode = 0;
+      let jsonBody: any = null;
+      const mockRes = {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(body: any) {
+          jsonBody = body;
+          return this;
+        },
+      };
+
+      await keepaliveHandler({}, mockRes);
+      expect(statusCode).toBe(200);
+      expect(jsonBody.ok).toBe(true);
+      expect(jsonBody.documentsStatus).toBe(200);
+      expect(jsonBody.foldersStatus).toBe(200);
+    } finally {
+      process.env.VITE_SUPABASE_URL = origUrl;
+      process.env.VITE_SUPABASE_ANON_KEY = origKey;
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

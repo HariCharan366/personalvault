@@ -1,10 +1,11 @@
 import React from 'react';
-import { NavLink, Outlet } from 'react-router-dom';
+import { NavLink, Outlet, useOutletContext } from 'react-router-dom';
 import { User, Shield, HardDrive } from 'lucide-react';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 export const SettingsLayout: React.FC = () => {
+  const outletContext = useOutletContext();
   const tabs = [
     { to: '/settings/profile', label: 'Profile', icon: User },
     { to: '/settings/security', label: 'Security', icon: Shield },
@@ -43,7 +44,7 @@ export const SettingsLayout: React.FC = () => {
         })}
       </div>
 
-      <Outlet />
+      <Outlet context={outletContext} />
     </div>
   );
 };

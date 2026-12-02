@@ -292,6 +292,78 @@ export const api = {
       blobSync,
     };
   },
+
+  async importBackupRecords(
+    userId: string,
+    folders: Folder[],
+    documents: DocumentItem[]
+  ): Promise<{ foldersImported: number; documentsImported: number; cloudSynced: boolean }> {
+    const normalizeOwner = (origUserId?: string) =>
+      isVaultOwner(userId) && origUserId === OWNER_USER_ID ? OWNER_USER_ID : userId;
+
+    // Sort parent folders before child subfolders to preserve hierarchy on insert
+    const remaining = new Map(folders.map((f) => [f.id, { ...f, user_id: normalizeOwner(f.user_id) }]));
+    const orderedFolders: Folder[] = [];
+    const placed = new Set<string>();
+
+    while (remaining.size > 0) {
+      let progress = false;
+      for (const [id, folder] of remaining) {
+        if (!folder.parent_id || placed.has(folder.parent_id) || !remaining.has(folder.parent_id)) {
+          orderedFolders.push(folder);
+          placed.add(id);
+          remaining.delete(id);
+          progress = true;
+        }
+      }
+      if (!progress) {
+        for (const folder of remaining.values()) orderedFolders.push(folder);
+        break;
+      }
+    }
+
+    for (const f of orderedFolders) {
+      await localPut('folders', f);
+    }
+
+    const normalizedDocs = documents.map((d) => ({
+      ...d,
+      user_id: normalizeOwner(d.user_id),
+      is_deleted: false,
+      deleted_at: null,
+    }));
+
+    for (const d of normalizedDocs) {
+      await localPut('documents', d);
+    }
+
+    let cloudSynced = false;
+    if (isSupabaseConfigured()) {
+      cloudSynced = true;
+      for (const f of orderedFolders) {
+        const ok = await ensureFolderChainInCloud(f.id);
+        if (!ok) {
+          cloudSynced = false;
+          break;
+        }
+      }
+      if (cloudSynced) {
+        for (const d of normalizedDocs) {
+          const res = await upsertDocumentInCloud(d, 'upsert');
+          if (!res.ok) {
+            cloudSynced = false;
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      foldersImported: orderedFolders.length,
+      documentsImported: normalizedDocs.length,
+      cloudSynced,
+    };
+  },
   // Profiles
   async getProfile(userId: string): Promise<Profile | null> {
     if (isSupabaseConfigured()) {
