@@ -110,7 +110,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUser(u);
           const prof = await api.getProfile(u.id);
           setProfile(prof);
-          setCurrentSessionId(session.access_token.slice(-16));
+          const savedSessionId = localStorage.getItem('personalvault_current_session_id');
+          setCurrentSessionId(savedSessionId || session.access_token.slice(-16));
         } else if (event === 'SIGNED_OUT') {
           setUser(null);
           setProfile(null);
@@ -166,6 +167,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: 'Incorrect master password. Access denied.' };
     }
 
+    const finalizeSession = async (
+      authUser: AuthUser,
+      userProfile: Profile | null
+    ): Promise<void> => {
+      setUser(authUser);
+      setProfile(userProfile);
+      setCurrentSessionId(sessionId);
+      localStorage.setItem('personalvault_current_session_id', sessionId);
+      localStorage.setItem(
+        LOCAL_STORAGE_AUTH_KEY,
+        JSON.stringify({ user: authUser, profile: userProfile, sessionId })
+      );
+
+      // Invalidate previous session entries for this same device
+      try {
+        const prev = await api.getActiveSessions(authUser.id);
+        for (const s of prev) {
+          if (s.device_name === device.deviceName || s.ip_address === ip) {
+            await api.revokeSession(s.id);
+          }
+        }
+      } catch {
+        // ignore session cleanup error
+      }
+
+      await api.recordLogin({
+        user_id: authUser.id,
+        status: 'Success',
+        timestamp: new Date().toISOString(),
+        ip_address: ip,
+        browser: device.browser,
+        browser_version: device.browserVersion,
+        os: device.os,
+        device_type: device.deviceType,
+        approximate_location: location,
+        session_id: sessionId,
+      });
+
+      const activeSession: ActiveSession = {
+        id: sessionId,
+        user_id: authUser.id,
+        session_token_hash: sessionId,
+        ip_address: ip,
+        device_name: device.deviceName,
+        browser: device.browser,
+        os: device.os,
+        location,
+        is_current: true,
+        last_active_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+      };
+      await api.upsertActiveSession(activeSession);
+
+      await api.logActivity({
+        user_id: authUser.id,
+        action: 'login_success',
+        entity_type: 'auth',
+        entity_id: sessionId,
+        entity_name: device.deviceName,
+        ip_address: ip,
+        device: device.deviceName,
+      });
+    };
+
     if (isSupabaseConfigured()) {
       try {
         const { data, error } = await supabase.auth.signInWithPassword({ email, password });
@@ -175,52 +240,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             email: data.user.email || email,
             user_metadata: data.user.user_metadata,
           };
-          setUser(u);
           const prof = await api.getProfile(u.id);
-          setProfile(prof);
-          setCurrentSessionId(sessionId);
-
-          // Record successful login
-          await api.recordLogin({
-            user_id: u.id,
-            status: 'Success',
-            timestamp: new Date().toISOString(),
-            ip_address: ip,
-            browser: device.browser,
-            browser_version: device.browserVersion,
-            os: device.os,
-            device_type: device.deviceType,
-            approximate_location: location,
-            session_id: sessionId,
-          });
-
-          // Register active session
-          const activeSession: ActiveSession = {
-            id: sessionId,
-            user_id: u.id,
-            session_token_hash: sessionId,
-            ip_address: ip,
-            device_name: device.deviceName,
-            browser: device.browser,
-            os: device.os,
-            location: location,
-            is_current: true,
-            last_active_at: new Date().toISOString(),
-            created_at: new Date().toISOString(),
-          };
-          await api.upsertActiveSession(activeSession);
-
-          // Log auth activity
-          await api.logActivity({
-            user_id: u.id,
-            action: 'login_success',
-            entity_type: 'auth',
-            entity_id: sessionId,
-            entity_name: device.deviceName,
-            ip_address: ip,
-            device: device.deviceName,
-          });
-
+          await finalizeSession(u, prof);
           return { success: true };
         }
       } catch (err: any) {
@@ -228,7 +249,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
-    // Authenticated session for Haricharan
+    // Authenticated fallback session for Haricharan when Supabase is offline/unreachable
     const localUserId = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
     const mockUser: AuthUser = {
       id: localUserId,
@@ -255,67 +276,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await api.updateProfile(prof);
     }
 
-    setUser(mockUser);
-    setProfile(prof);
-    setCurrentSessionId(sessionId);
-    localStorage.setItem('personalvault_current_session_id', sessionId);
-
-    localStorage.setItem(
-      LOCAL_STORAGE_AUTH_KEY,
-      JSON.stringify({ user: mockUser, profile: prof, sessionId })
-    );
-
-    // Invalidate any previous session for this device
-    try {
-      const prev = await api.getActiveSessions(localUserId);
-      for (const s of prev) {
-        if (s.device_name === device.deviceName || s.ip_address === ip) {
-          await api.revokeSession(s.id);
-        }
-      }
-    } catch {
-      // ignore
-    }
-
-    // Record login
-    await api.recordLogin({
-      user_id: mockUser.id,
-      status: 'Success',
-      timestamp: new Date().toISOString(),
-      ip_address: ip,
-      browser: device.browser,
-      browser_version: device.browserVersion,
-      os: device.os,
-      device_type: device.deviceType,
-      approximate_location: location,
-      session_id: sessionId,
-    });
-
-    // Register active session
-    await api.upsertActiveSession({
-      id: sessionId,
-      user_id: mockUser.id,
-      session_token_hash: sessionId,
-      ip_address: ip,
-      device_name: device.deviceName,
-      browser: device.browser,
-      os: device.os,
-      location,
-      is_current: true,
-      last_active_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    });
-
-    await api.logActivity({
-      user_id: mockUser.id,
-      action: 'login_success',
-      entity_type: 'auth',
-      entity_id: sessionId,
-      entity_name: device.deviceName,
-      ip_address: ip,
-      device: device.deviceName,
-    });
-
+    await finalizeSession(mockUser, prof);
     return { success: true };
   };
 

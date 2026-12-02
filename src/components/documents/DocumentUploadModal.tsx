@@ -4,7 +4,8 @@ import { useVault } from '@/contexts/VaultContext';
 import { useToast } from '@/contexts/ToastContext';
 import { api } from '@/services/api';
 import { uploadEncryptedFile } from '@/services/storage';
-import { encryptDocument, calculateSha256 } from '@/services/crypto';
+import { encryptDocument } from '@/services/crypto';
+import { resetCloudCooldown } from '@/integrations/supabase';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
@@ -14,7 +15,6 @@ import {
   File,
   X,
   CheckCircle2,
-  AlertTriangle,
   Tag,
   Calendar,
   Folder as FolderIcon,
@@ -130,8 +130,10 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
       return;
     }
 
+    resetCloudCooldown();
     setIsProcessing(true);
     let successCount = 0;
+    let allSyncedToCloud = true;
 
     const tags = tagsInput
       .split(',')
@@ -159,14 +161,17 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
         );
 
         const docId = crypto.randomUUID();
-        const { storagePath, error: uploadErr } = await uploadEncryptedFile(
+        const uploadRes = await uploadEncryptedFile(
           user.id,
           docId,
           encryptionResult.encryptedData
         );
 
-        if (uploadErr || !storagePath) {
-          throw new Error(uploadErr || 'Upload failed');
+        if (uploadRes.error || !uploadRes.storagePath) {
+          throw new Error(uploadRes.error || 'Upload failed');
+        }
+        if (!uploadRes.cloudSynced) {
+          allSyncedToCloud = false;
         }
 
         // Step 3: Record metadata in DB
@@ -174,7 +179,7 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
           user_id: user.id,
           title: item.name.replace(/\.[^/.]+$/, ''),
           original_filename: item.name,
-          storage_path: storagePath,
+          storage_path: uploadRes.storagePath,
           file_size: item.size,
           mime_type: item.type,
           category_id: null,
@@ -188,6 +193,10 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
           current_version: 1,
           tags,
         });
+
+        if (!api.getCloudSyncStatus().reachable) {
+          allSyncedToCloud = false;
+        }
 
         // Log document upload activity
         await api.logActivity({
@@ -215,7 +224,15 @@ export const DocumentUploadModal: React.FC<DocumentUploadModalProps> = ({
     setIsProcessing(false);
 
     if (successCount > 0) {
-      showToast('success', 'Upload Successful', `${successCount} document(s) safely encrypted and stored.`);
+      if (allSyncedToCloud) {
+        showToast('success', 'Upload Successful', `${successCount} document(s) safely encrypted and synced to cloud.`);
+      } else {
+        showToast(
+          'warning',
+          'Saved Locally Only',
+          `${successCount} document(s) encrypted on this device, but cloud sync failed. Other devices won't see them until Supabase is reachable.`
+        );
+      }
       onUploadComplete();
       setQueue([]);
       setTagsInput('');

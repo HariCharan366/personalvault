@@ -4,6 +4,13 @@ import { supabase, isSupabaseConfigured, STORAGE_BUCKET } from '@/integrations/s
 const DB_NAME = 'personalvault_local_storage';
 const STORE_NAME = 'encrypted_files';
 
+function toUploadBytes(rawData: ArrayBuffer | Uint8Array | Blob | any): Uint8Array | Blob {
+  if (rawData instanceof Uint8Array) return rawData;
+  if (rawData instanceof ArrayBuffer) return new Uint8Array(rawData);
+  if (typeof Blob !== 'undefined' && rawData instanceof Blob) return rawData;
+  return new Uint8Array(rawData);
+}
+
 function openLocalDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1);
@@ -18,6 +25,13 @@ function openLocalDb(): Promise<IDBDatabase> {
   });
 }
 
+export interface StorageUploadResult {
+  storagePath: string;
+  cloudSynced: boolean;
+  cloudError?: string;
+  error?: string;
+}
+
 /**
  * Uploads an encrypted file (Blob/ArrayBuffer) to Supabase Storage or local secure blobstore.
  * Storage path format: {userId}/{documentId}.enc
@@ -26,7 +40,7 @@ export async function uploadEncryptedFile(
   userId: string,
   documentId: string,
   encryptedData: ArrayBuffer | Blob
-): Promise<{ storagePath: string; error?: string }> {
+): Promise<StorageUploadResult> {
   const storagePath = `${userId}/${documentId}.enc`;
 
   // Always write to local encrypted object store for offline resilience and fast caching
@@ -49,9 +63,7 @@ export async function uploadEncryptedFile(
 
   if (isSupabaseConfigured()) {
     try {
-      const payload = encryptedData instanceof Blob
-        ? encryptedData
-        : (encryptedData instanceof Uint8Array ? encryptedData : new Uint8Array(encryptedData));
+      const payload = toUploadBytes(encryptedData);
 
       const { error } = await supabase.storage
         .from(STORAGE_BUCKET)
@@ -62,17 +74,17 @@ export async function uploadEncryptedFile(
 
       if (error) {
         console.warn('Supabase storage upload error, relying on local copy:', error);
-        return { storagePath };
+        return { storagePath, cloudSynced: false, cloudError: error.message || 'Cloud storage upload error' };
       }
 
-      return { storagePath };
+      return { storagePath, cloudSynced: true };
     } catch (err: any) {
       console.warn('Supabase upload exception, relying on local copy:', err);
-      return { storagePath };
+      return { storagePath, cloudSynced: false, cloudError: err?.message || 'Cloud storage unreachable' };
     }
   }
 
-  return { storagePath };
+  return { storagePath, cloudSynced: false, cloudError: 'Cloud storage not configured' };
 }
 
 /**
@@ -134,11 +146,23 @@ export async function downloadEncryptedFile(storagePath: string): Promise<{ data
   }
 }
 
+export interface BlobSyncSummary {
+  synced: number;
+  failed: number;
+  unreachable: boolean;
+}
+
 /**
- * Syncs any locally stored encrypted ciphertext blobs up to Supabase Storage.
+ * Syncs locally stored encrypted ciphertext blobs up to Supabase Storage when missing remotely.
  */
-export async function syncLocalFilesToCloud(): Promise<void> {
-  if (!isSupabaseConfigured()) return;
+export async function syncLocalFilesToCloud(): Promise<BlobSyncSummary> {
+  if (!isSupabaseConfigured()) {
+    return { synced: 0, failed: 0, unreachable: true };
+  }
+
+  let synced = 0;
+  let failed = 0;
+
   try {
     const db = await openLocalDb();
     const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
@@ -149,8 +173,41 @@ export async function syncLocalFilesToCloud(): Promise<void> {
       req.onerror = () => reject(req.error);
     });
 
+    if (keys.length === 0) {
+      return { synced: 0, failed: 0, unreachable: false };
+    }
+
+    // Check which remote objects already exist by folder prefix so we avoid redundant multi-MB uploads
+    const remoteExisting = new Set<string>();
+    const prefixes = Array.from(
+      new Set(
+        keys
+          .map((k) => String(k).split('/'))
+          .filter((parts) => parts.length >= 2)
+          .map((parts) => parts.slice(0, -1).join('/'))
+      )
+    );
+
+    for (const prefix of prefixes) {
+      const { data: listed, error: listErr } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .list(prefix, { limit: 1000 });
+      if (listErr) {
+        return { synced: 0, failed: keys.length, unreachable: true };
+      }
+      if (listed) {
+        for (const item of listed) {
+          remoteExisting.add(`${prefix}/${item.name}`);
+        }
+      }
+    }
+
     for (const key of keys) {
       const storagePath = String(key);
+      if (remoteExisting.has(storagePath)) {
+        continue;
+      }
+
       const rawData = await new Promise<any>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readonly');
         const store = tx.objectStore(STORE_NAME);
@@ -160,25 +217,23 @@ export async function syncLocalFilesToCloud(): Promise<void> {
       });
 
       if (rawData) {
-        let payload: Uint8Array | Blob;
-        if (rawData instanceof Uint8Array) {
-          payload = rawData;
-        } else if (rawData instanceof ArrayBuffer) {
-          payload = new Uint8Array(rawData);
-        } else if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
-          payload = rawData;
-        } else {
-          payload = new Uint8Array(rawData);
-        }
-
-        await supabase.storage.from(STORAGE_BUCKET).upload(storagePath, payload, {
+        const payload = toUploadBytes(rawData);
+        const { error: upErr } = await supabase.storage.from(STORAGE_BUCKET).upload(storagePath, payload, {
           contentType: 'application/octet-stream',
           upsert: true,
         });
+        if (upErr) {
+          failed++;
+        } else {
+          synced++;
+        }
       }
     }
+
+    return { synced, failed, unreachable: false };
   } catch (e) {
     console.warn('Sync local files to cloud fallback:', e);
+    return { synced, failed: failed || 1, unreachable: true };
   }
 }
 

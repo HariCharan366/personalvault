@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useVault } from '@/contexts/VaultContext';
@@ -23,11 +23,13 @@ import {
   History,
   Eye,
   FolderOpen,
+  RefreshCw,
 } from 'lucide-react';
 import type { DocumentItem, Folder } from '@/types';
 
 interface ContextType {
   refreshData: () => void;
+  isSyncing?: boolean;
   folders: Folder[];
   documents: DocumentItem[];
   searchQuery?: string;
@@ -37,11 +39,20 @@ export const Documents: React.FC = () => {
   const { user } = useAuth();
   const { isUnlocked } = useVault();
   const { showToast } = useToast();
-  const { folders, documents, refreshData, searchQuery: globalSearch } = useOutletContext<ContextType>();
+  const { folders, documents, refreshData, isSyncing, searchQuery: globalSearch } = useOutletContext<ContextType>();
   const [searchParams] = useSearchParams();
 
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [searchQuery, setSearchQuery] = useState(searchParams.get('q') || globalSearch || '');
+
+  useEffect(() => {
+    const paramQ = searchParams.get('q');
+    if (paramQ !== null) {
+      setSearchQuery(paramQ);
+    } else if (typeof globalSearch === 'string') {
+      setSearchQuery(globalSearch);
+    }
+  }, [searchParams, globalSearch]);
   const [selectedFolder, setSelectedFolder] = useState<string>(searchParams.get('folder') || 'all');
   const [selectedType, setSelectedType] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc'>('date_desc');
@@ -116,8 +127,18 @@ export const Documents: React.FC = () => {
           </h1>
         </div>
 
-        {/* View toggles */}
+        {/* View toggles & refresh */}
         <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={refreshData}
+            disabled={isSyncing}
+            leftIcon={<RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />}
+            title="Refresh & Sync Files"
+          >
+            Sync
+          </Button>
           <div className="flex items-center p-1 rounded-xl bg-slate-200 dark:bg-obsidian-900 border border-slate-300 dark:border-white/[0.08]">
             <button
               onClick={() => setViewMode('grid')}

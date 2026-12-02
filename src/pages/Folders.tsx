@@ -6,7 +6,6 @@ import { api } from '@/services/api';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
-import { Badge } from '@/components/ui/Badge';
 import { Modal } from '@/components/ui/Modal';
 import { DocumentPreviewModal } from '@/components/documents/DocumentPreviewModal';
 import { getFolderAncestors, getFolderHierarchy } from '@/utils/folder';
@@ -23,6 +22,7 @@ import {
   Eye,
   Layers,
   UploadCloud,
+  RefreshCw,
 } from 'lucide-react';
 import type { Folder, DocumentItem } from '@/types';
 
@@ -30,6 +30,7 @@ interface ContextType {
   folders: Folder[];
   documents: DocumentItem[];
   refreshData: () => void;
+  isSyncing?: boolean;
   onOpenUpload?: () => void;
 }
 
@@ -47,7 +48,7 @@ const PRESET_COLORS = [
 export const Folders: React.FC = () => {
   const { user } = useAuth();
   const { showToast } = useToast();
-  const { folders, documents, refreshData, onOpenUpload } = useOutletContext<ContextType>();
+  const { folders, documents, refreshData, isSyncing, onOpenUpload } = useOutletContext<ContextType>();
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Active folder ID from URL or null (Root)
@@ -186,7 +187,17 @@ export const Folders: React.FC = () => {
           </h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={refreshData}
+            disabled={isSyncing}
+            leftIcon={<RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />}
+            title="Refresh Folders"
+          >
+            Sync
+          </Button>
           {currentFolder && (
             <Button
               variant="outline"

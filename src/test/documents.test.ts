@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { api } from '@/services/api';
 import { uploadEncryptedFile, downloadEncryptedFile, deleteEncryptedFile } from '@/services/storage';
 import { calculateSha256 } from '@/services/crypto';
+import { checkCloudHealth } from '@/integrations/supabase';
 
 // Polyfill indexedDB in jsdom environment if needed
 import 'fake-indexeddb/auto';
@@ -174,6 +175,20 @@ describe('Document Management Lifecycle & Storage Operations', () => {
     expect(userFolders.some((f) => f.id === rootFolder.id)).toBe(true);
     expect(userFolders.some((f) => f.id === subFolder.id)).toBe(true);
     expect(userFolders.some((f) => f.id === deepFolder.id)).toBe(true);
+
+    // 5. Deleting root folder cascades cleanly to subfolders locally
+    await api.deleteFolder(rootFolder.id);
+    const remainingFolders = await api.getFolders(userId);
+    expect(remainingFolders.some((f) => f.id === rootFolder.id)).toBe(false);
+    expect(remainingFolders.some((f) => f.id === subFolder.id)).toBe(false);
+    expect(remainingFolders.some((f) => f.id === deepFolder.id)).toBe(false);
+  });
+
+  it('accurately detects unreachable cloud health instead of reporting false connected state', async () => {
+    const health = await checkCloudHealth();
+    expect(health.success).toBe(false);
+    expect(['unreachable', 'not_configured', 'error']).toContain(health.state);
+    expect(health.message.length).toBeGreaterThan(10);
   });
 });
 

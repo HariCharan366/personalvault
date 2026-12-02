@@ -1,5 +1,11 @@
-import { supabase, isSupabaseConfigured } from '@/integrations/supabase';
-import { deleteEncryptedFile } from './storage';
+import {
+  supabase,
+  isSupabaseConfigured,
+  checkCloudHealth,
+  resetCloudCooldown,
+  type CloudHealthResult,
+} from '@/integrations/supabase';
+import { deleteEncryptedFile, syncLocalFilesToCloud, type BlobSyncSummary } from './storage';
 import type {
   Category,
   Folder,
@@ -102,23 +108,210 @@ async function localDelete(storeName: string, id: string): Promise<void> {
   }
 }
 
+export interface CloudSyncStatus {
+  reachable: boolean;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+const KNOWN_CLOUD_STORAGE_PREFIX = 'personalvault_known_cloud_';
+const memoryKnownCloudIds: Record<'folders' | 'documents', Set<string>> = {
+  folders: new Set<string>(),
+  documents: new Set<string>(),
+};
+
+let cloudSyncStatus: CloudSyncStatus = {
+  reachable: true,
+  lastError: null,
+  updatedAt: new Date().toISOString(),
+};
+
+function recordCloudResult(ok: boolean, error?: string | null): void {
+  cloudSyncStatus = {
+    reachable: ok,
+    lastError: ok ? null : error || 'Cloud server unreachable',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function getKnownCloudIds(kind: 'folders' | 'documents'): Set<string> {
+  try {
+    const raw = typeof localStorage !== 'undefined'
+      ? localStorage.getItem(`${KNOWN_CLOUD_STORAGE_PREFIX}${kind}`)
+      : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set<string>(parsed.map(String));
+      }
+    }
+  } catch {
+    // ignore storage parse failure
+  }
+  return new Set(memoryKnownCloudIds[kind]);
+}
+
+function saveKnownCloudIds(kind: 'folders' | 'documents', ids: Set<string>): void {
+  memoryKnownCloudIds[kind] = new Set(ids);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`${KNOWN_CLOUD_STORAGE_PREFIX}${kind}`, JSON.stringify(Array.from(ids)));
+    }
+  } catch {
+    // ignore storage write failure
+  }
+}
+
+function markKnownCloudIds(kind: 'folders' | 'documents', ids: string[]): void {
+  if (ids.length === 0) return;
+  const set = getKnownCloudIds(kind);
+  for (const id of ids) set.add(id);
+  saveKnownCloudIds(kind, set);
+}
+
+function unmarkKnownCloudIds(kind: 'folders' | 'documents', ids: string[]): void {
+  if (ids.length === 0) return;
+  const set = getKnownCloudIds(kind);
+  for (const id of ids) set.delete(id);
+  saveKnownCloudIds(kind, set);
+}
+
+const OWNER_USER_ID = '9fb3d8c6-106c-4f12-90b3-c8675890036c';
+
+function isVaultOwner(userId: string): boolean {
+  return !userId || userId === OWNER_USER_ID || userId.includes('haricharan');
+}
+
+/**
+ * Ensures a folder and all its ancestor folders exist in Supabase before inserting/updating child rows.
+ */
+async function ensureFolderChainInCloud(folderId: string | null | undefined): Promise<boolean> {
+  if (!folderId || !isSupabaseConfigured()) return false;
+  const allFolders = await localGetAll<Folder>('folders');
+  const byId = new Map(allFolders.map((f) => [f.id, f]));
+
+  const chain: Folder[] = [];
+  const visited = new Set<string>();
+  let currId: string | null | undefined = folderId;
+
+  while (currId && !visited.has(currId)) {
+    visited.add(currId);
+    const f = byId.get(currId);
+    if (!f) break;
+    chain.unshift(f);
+    currId = f.parent_id;
+  }
+
+  for (const folder of chain) {
+    const { error } = await supabase.from('folders').upsert(folder, { onConflict: 'id' });
+    if (error) {
+      recordCloudResult(false, error.message);
+      return false;
+    }
+    markKnownCloudIds('folders', [folder.id]);
+  }
+  return chain.length > 0;
+}
+
+/**
+ * Inserts or updates a document in Supabase, syncing any missing parent folders first on FK error.
+ */
+async function upsertDocumentInCloud(
+  doc: DocumentItem,
+  mode: 'insert' | 'upsert' = 'upsert'
+): Promise<{ ok: boolean; data: DocumentItem | null; error?: string }> {
+  const { tags: _tags, ...dbDoc } = doc;
+  const op =
+    mode === 'insert'
+      ? supabase.from('documents').insert(dbDoc).select().single()
+      : supabase.from('documents').upsert(dbDoc, { onConflict: 'id' }).select().single();
+
+  const { data, error } = await op;
+  if (!error) {
+    recordCloudResult(true);
+    markKnownCloudIds('documents', [doc.id]);
+    return { ok: true, data: data || dbDoc };
+  }
+
+  if (error.code === '23503' && dbDoc.folder_id) {
+    const folderOk = await ensureFolderChainInCloud(dbDoc.folder_id);
+    if (folderOk) {
+      const retryOp =
+        mode === 'insert'
+          ? supabase.from('documents').insert(dbDoc).select().single()
+          : supabase.from('documents').upsert(dbDoc, { onConflict: 'id' }).select().single();
+      const retry = await retryOp;
+      if (!retry.error) {
+        recordCloudResult(true);
+        markKnownCloudIds('documents', [doc.id]);
+        return { ok: true, data: retry.data || dbDoc };
+      }
+    }
+
+    const fallbackDoc = { ...dbDoc, folder_id: null };
+    const fallbackOp =
+      mode === 'insert'
+        ? supabase.from('documents').insert(fallbackDoc).select().single()
+        : supabase.from('documents').upsert(fallbackDoc, { onConflict: 'id' }).select().single();
+    const fallback = await fallbackOp;
+    if (!fallback.error) {
+      recordCloudResult(true);
+      markKnownCloudIds('documents', [doc.id]);
+      return { ok: true, data: fallback.data || fallbackDoc };
+    }
+    recordCloudResult(false, fallback.error.message);
+    return { ok: false, data: null, error: fallback.error.message };
+  }
+
+  recordCloudResult(false, error.message);
+  return { ok: false, data: null, error: error.message };
+}
+
 export const api = {
+  getCloudSyncStatus(): CloudSyncStatus {
+    return { ...cloudSyncStatus };
+  },
+
+  async syncVaultNow(userId: string): Promise<{
+    cloudHealth: CloudHealthResult;
+    foldersCount: number;
+    documentsCount: number;
+    blobSync: BlobSyncSummary;
+  }> {
+    resetCloudCooldown();
+    const cloudHealth = await checkCloudHealth(true);
+    const folders = await this.getFolders(userId);
+    const documents = await this.getDocuments(userId);
+    const blobSync = cloudHealth.success
+      ? await syncLocalFilesToCloud()
+      : { synced: 0, failed: 0, unreachable: true };
+    return {
+      cloudHealth,
+      foldersCount: folders.length,
+      documentsCount: documents.length,
+      blobSync,
+    };
+  },
   // Profiles
   async getProfile(userId: string): Promise<Profile | null> {
     if (isSupabaseConfigured()) {
-      const { data } = await supabase.from('profiles').select('*').eq('id', userId).maybeSingle();
-      return data;
+      try {
+        const { data, error } = await supabase.from('profiles').select('*').eq('id', userId).maybeSingle();
+        if (!error && data) {
+          await localPut('profiles', data);
+          return data;
+        }
+      } catch {
+        // fallback to local profile
+      }
     }
     const all = await localGetAll<Profile>('profiles');
     return all.find((p) => p.id === userId) || null;
   },
 
   async updateProfile(profile: Partial<Profile> & { id: string }): Promise<void> {
-    if (isSupabaseConfigured()) {
-      await supabase.from('profiles').update(profile).eq('id', profile.id);
-      return;
-    }
-    const existing = (await this.getProfile(profile.id)) || {
+    const all = await localGetAll<Profile>('profiles');
+    const existing = all.find((p) => p.id === profile.id) || {
       id: profile.id,
       email: '',
       two_factor_enabled: false,
@@ -127,6 +320,13 @@ export const api = {
       updated_at: new Date().toISOString(),
     };
     await localPut('profiles', { ...existing, ...profile, updated_at: new Date().toISOString() });
+    if (isSupabaseConfigured()) {
+      try {
+        await supabase.from('profiles').update(profile).eq('id', profile.id);
+      } catch {
+        // fallback handled locally
+      }
+    }
   },
 
   // Vault Settings
@@ -220,7 +420,7 @@ export const api = {
 
   // Folders
   async getFolders(userId: string): Promise<Folder[]> {
-    const isOwner = !userId || userId === '9fb3d8c6-106c-4f12-90b3-c8675890036c' || userId.includes('haricharan');
+    const isOwner = isVaultOwner(userId);
     const PRUNED_DEFAULT_FOLDER_IDS = new Set([
       '11111111-aaaa-bbbb-cccc-111111111111',
       '22222222-aaaa-bbbb-cccc-222222222222',
@@ -240,6 +440,7 @@ export const api = {
     const isPruned = (f: Folder) => PRUNED_DEFAULT_FOLDER_IDS.has(f.id) || PRUNED_DEFAULT_FOLDER_NAMES.has(f.name);
 
     let cloudFolders: Folder[] = [];
+    let cloudOk = false;
 
     if (isSupabaseConfigured()) {
       try {
@@ -248,26 +449,43 @@ export const api = {
           query = query.eq('user_id', userId);
         }
         const { data, error } = await query.order('name');
-        if (!error && data) {
+        if (!error && Array.isArray(data)) {
+          cloudOk = true;
+          recordCloudResult(true);
           cloudFolders = data.filter((f) => !isPruned(f));
           for (const f of cloudFolders) {
             await localPut('folders', f);
           }
+        } else if (error) {
+          recordCloudResult(false, error.message);
         }
-      } catch (e) {
+      } catch (e: any) {
         console.warn('Failed to load folders from Supabase:', e);
+        recordCloudResult(false, e?.message);
       }
     }
 
     const all = await localGetAll<Folder>('folders');
-    // Clean up any pruned default folders from local IndexedDB
+    const knownCloudFolders = getKnownCloudIds('folders');
+    const cloudFolderIds = new Set(cloudFolders.map((c) => c.id));
+
     for (const f of all) {
       if (isPruned(f)) {
         await localDelete('folders', f.id);
+        unmarkKnownCloudIds('folders', [f.id]);
+      } else if (cloudOk && knownCloudFolders.has(f.id) && !cloudFolderIds.has(f.id)) {
+        // Folder was deleted on another device
+        await localDelete('folders', f.id);
+        unmarkKnownCloudIds('folders', [f.id]);
       }
     }
 
-    const local = all.filter((f) => (isOwner || f.user_id === userId) && !isPruned(f));
+    if (cloudOk && cloudFolders.length > 0) {
+      markKnownCloudIds('folders', cloudFolders.map((c) => c.id));
+    }
+
+    const refreshedLocalAll = await localGetAll<Folder>('folders');
+    const local = refreshedLocalAll.filter((f) => (isOwner || f.user_id === userId) && !isPruned(f));
 
     const folderMap = new Map<string, Folder>();
     for (const f of local) folderMap.set(f.id, f);
@@ -275,13 +493,11 @@ export const api = {
 
     const combined = Array.from(folderMap.values()).sort((a, b) => a.name.localeCompare(b.name));
 
-    // Sync any user-created local folders to Supabase that are not yet in cloud
-    if (isSupabaseConfigured() && local.length > 0) {
-      const cloudIds = new Set(cloudFolders.map((c) => c.id));
-      for (const f of local) {
-        if (!cloudIds.has(f.id) && !isPruned(f)) {
-          Promise.resolve(supabase.from('folders').upsert(f, { onConflict: 'id' })).catch(() => {});
-        }
+    // Sync local-only folders to Supabase (root folders first via ancestor chain)
+    if (cloudOk && local.length > 0) {
+      const pendingFolders = local.filter((f) => !cloudFolderIds.has(f.id) && !isPruned(f));
+      for (const f of pendingFolders) {
+        await ensureFolderChainInCloud(f.id);
       }
     }
 
@@ -298,26 +514,31 @@ export const api = {
     await localPut('folders', newFolder);
     if (isSupabaseConfigured()) {
       try {
-        const { data } = await supabase.from('folders').insert(newFolder).select().single();
-        if (data) return data;
-      } catch (e) {
+        if (newFolder.parent_id) {
+          await ensureFolderChainInCloud(newFolder.parent_id);
+        }
+        const { data, error } = await supabase.from('folders').insert(newFolder).select().single();
+        if (!error && data) {
+          recordCloudResult(true);
+          markKnownCloudIds('folders', [data.id]);
+          return data;
+        }
+        if (error) {
+          recordCloudResult(false, error.message);
+        }
+      } catch (e: any) {
         console.warn('Create folder Supabase fallback:', e);
+        recordCloudResult(false, e?.message);
       }
     }
     return newFolder;
   },
 
   async deleteFolder(id: string): Promise<void> {
-    if (isSupabaseConfigured()) {
-      await supabase.from('folders').delete().eq('id', id);
-      return;
-    }
-
-    // Local IndexedDB: cascade delete subfolders and unfile documents
+    // Always clean local IndexedDB cascade so deleted folders never resurrect on sync
     const allFolders = await localGetAll<Folder>('folders');
     const folderIdsToDelete = new Set<string>([id]);
-    
-    // Find all descendant subfolders
+
     let added = true;
     while (added) {
       added = false;
@@ -329,11 +550,13 @@ export const api = {
       }
     }
 
-    for (const fId of folderIdsToDelete) {
+    const idsList = Array.from(folderIdsToDelete);
+    for (const fId of idsList) {
       await localDelete('folders', fId);
     }
+    unmarkKnownCloudIds('folders', idsList);
 
-    // Unfile documents belonging to deleted folders
+    // Unfile local documents belonging to deleted folders
     const allDocs = await localGetAll<DocumentItem>('documents');
     for (const d of allDocs) {
       if (d.folder_id && folderIdsToDelete.has(d.folder_id)) {
@@ -341,64 +564,84 @@ export const api = {
         await localPut('documents', d);
       }
     }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const { error } = await supabase.from('folders').delete().in('id', idsList);
+        if (error) {
+          recordCloudResult(false, error.message);
+        } else {
+          recordCloudResult(true);
+        }
+      } catch (e: any) {
+        console.warn('Delete folder Supabase fallback:', e);
+        recordCloudResult(false, e?.message);
+      }
+    }
   },
 
   // Documents
   async getDocuments(userId: string, includeDeleted = false): Promise<DocumentItem[]> {
-    const isOwner = !userId || userId === '9fb3d8c6-106c-4f12-90b3-c8675890036c' || userId.includes('haricharan');
-    let cloudDocs: DocumentItem[] = [];
+    const isOwner = isVaultOwner(userId);
+    let allCloudDocs: DocumentItem[] = [];
+    let cloudOk = false;
 
     if (isSupabaseConfigured()) {
       try {
         let query = supabase.from('documents').select('*');
-        if (!includeDeleted) {
-          query = query.eq('is_deleted', false);
-        }
         if (!isOwner) {
           query = query.eq('user_id', userId);
         }
         const { data, error } = await query.order('created_at', { ascending: false });
-        if (!error && data) {
-          cloudDocs = data;
+        if (!error && Array.isArray(data)) {
+          cloudOk = true;
+          recordCloudResult(true);
+          allCloudDocs = data;
           for (const d of data) {
             await localPut('documents', d);
           }
+        } else if (error) {
+          recordCloudResult(false, error.message);
         }
-      } catch (e) {
+      } catch (e: any) {
         console.warn('Failed to load documents from Supabase:', e);
+        recordCloudResult(false, e?.message);
       }
+    }
+
+    const cloudAllIds = new Set(allCloudDocs.map((d) => d.id));
+    const knownCloudDocs = getKnownCloudIds('documents');
+
+    if (cloudOk) {
+      const preLocal = await localGetAll<DocumentItem>('documents');
+      for (const d of preLocal) {
+        if ((isOwner || d.user_id === userId) && knownCloudDocs.has(d.id) && !cloudAllIds.has(d.id)) {
+          // Document was permanently purged on another device
+          await localDelete('documents', d.id);
+          unmarkKnownCloudIds('documents', [d.id]);
+        }
+      }
+      markKnownCloudIds('documents', allCloudDocs.map((d) => d.id));
     }
 
     const all = await localGetAll<DocumentItem>('documents');
     const local = all
-      .filter((d) => (isOwner || d.user_id === userId) && (includeDeleted || !d.is_deleted))
+      .filter((d) => isOwner || d.user_id === userId)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
-    // Merge cloud and local documents so nothing is lost
+    // Merge cloud and local documents (cloud state overrides local cache for consistency)
     const docMap = new Map<string, DocumentItem>();
     for (const d of local) docMap.set(d.id, d);
-    for (const d of cloudDocs) docMap.set(d.id, d);
+    for (const d of allCloudDocs) docMap.set(d.id, d);
     const combined = Array.from(docMap.values())
       .filter((d) => includeDeleted || !d.is_deleted)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
-    // Sync any local docs that are not yet in the cloud (strip tags for schema compatibility)
-    if (isSupabaseConfigured() && local.length > 0) {
-      const cloudIds = new Set(cloudDocs.map((d) => d.id));
-      for (const d of local) {
-        if (!cloudIds.has(d.id)) {
-          const { tags, ...dbDoc } = d;
-          Promise.resolve(supabase.from('documents').upsert(dbDoc, { onConflict: 'id' }))
-            .then((res: any) => {
-              if (res?.error && res.error.code === '23503' && dbDoc.folder_id) {
-                // If folder doesn't exist in Supabase yet, upsert without folder_id so file is never lost!
-                Promise.resolve(
-                  supabase.from('documents').upsert({ ...dbDoc, folder_id: null }, { onConflict: 'id' })
-                ).catch(() => {});
-              }
-            })
-            .catch(() => {});
-        }
+    // Sync any local-only documents that are not yet in the cloud
+    if (cloudOk && local.length > 0) {
+      const pendingLocalDocs = local.filter((d) => !cloudAllIds.has(d.id));
+      for (const d of pendingLocalDocs) {
+        await upsertDocumentInCloud(d, 'upsert');
       }
     }
 
@@ -408,10 +651,15 @@ export const api = {
   async getDocumentById(id: string): Promise<DocumentItem | null> {
     if (isSupabaseConfigured()) {
       try {
-        const { data } = await supabase.from('documents').select('*').eq('id', id).maybeSingle();
-        if (data) return data;
-      } catch (e) {
+        const { data, error } = await supabase.from('documents').select('*').eq('id', id).maybeSingle();
+        if (!error && data) {
+          recordCloudResult(true);
+          return data;
+        }
+        if (error) recordCloudResult(false, error.message);
+      } catch (e: any) {
         console.warn('Get document by id Supabase fallback:', e);
+        recordCloudResult(false, e?.message);
       }
     }
     const all = await localGetAll<DocumentItem>('documents');
@@ -428,19 +676,13 @@ export const api = {
     await localPut('documents', newDoc);
     if (isSupabaseConfigured()) {
       try {
-        const { tags, ...dbDoc } = newDoc;
-        const { data, error } = await supabase.from('documents').insert(dbDoc).select().single();
-        if (!error && data) return { ...data, tags: newDoc.tags || [] };
-        // If folder foreign key constraint fails, retry with folder_id: null
-        if (error && error.code === '23503' && dbDoc.folder_id) {
-          const fallbackDoc = { ...dbDoc, folder_id: null };
-          const retryRes = await supabase.from('documents').insert(fallbackDoc).select().single();
-          if (!retryRes.error && retryRes.data) {
-            return { ...retryRes.data, tags: newDoc.tags || [] };
-          }
+        const res = await upsertDocumentInCloud(newDoc, 'insert');
+        if (res.ok && res.data) {
+          return { ...res.data, tags: newDoc.tags || [] };
         }
-      } catch (e) {
+      } catch (e: any) {
         console.warn('Create document Supabase fallback:', e);
+        recordCloudResult(false, e?.message);
       }
     }
     return newDoc;
@@ -449,17 +691,33 @@ export const api = {
   async updateDocument(id: string, updates: Partial<DocumentItem>): Promise<void> {
     const all = await localGetAll<DocumentItem>('documents');
     const existing = all.find((d) => d.id === id);
+    const updatedAt = new Date().toISOString();
     if (existing) {
-      await localPut('documents', { ...existing, ...updates, updated_at: new Date().toISOString() });
+      await localPut('documents', { ...existing, ...updates, updated_at: updatedAt });
     }
     if (isSupabaseConfigured()) {
       try {
-        const { tags, ...dbUpdates } = updates;
+        const { tags: _tags, ...dbUpdates } = updates;
         if (Object.keys(dbUpdates).length > 0) {
-          await supabase.from('documents').update({ ...dbUpdates, updated_at: new Date().toISOString() }).eq('id', id);
+          const { error } = await supabase
+            .from('documents')
+            .update({ ...dbUpdates, updated_at: updatedAt })
+            .eq('id', id);
+
+          if (error && error.code === '23503' && dbUpdates.folder_id) {
+            await ensureFolderChainInCloud(dbUpdates.folder_id);
+            const retry = await supabase
+              .from('documents')
+              .update({ ...dbUpdates, updated_at: updatedAt })
+              .eq('id', id);
+            recordCloudResult(!retry.error, retry.error?.message);
+          } else {
+            recordCloudResult(!error, error?.message);
+          }
         }
-      } catch (e) {
+      } catch (e: any) {
         console.warn('Update document Supabase fallback:', e);
+        recordCloudResult(false, e?.message);
       }
     }
   },
@@ -494,11 +752,14 @@ export const api = {
     } catch {}
 
     await localDelete('documents', id);
+    unmarkKnownCloudIds('documents', [id]);
     if (isSupabaseConfigured()) {
       try {
-        await supabase.from('documents').delete().eq('id', id);
-      } catch (e) {
+        const { error } = await supabase.from('documents').delete().eq('id', id);
+        recordCloudResult(!error, error?.message);
+      } catch (e: any) {
         console.warn('Purge document Supabase fallback:', e);
+        recordCloudResult(false, e?.message);
       }
     }
   },
