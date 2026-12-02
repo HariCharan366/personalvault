@@ -121,6 +121,7 @@ export type ActivityAction =
   | 'login_success'
   | 'login_failed'
   | 'logout'
+  | 'auto_logout'
   | 'session_revoked';
 
 export interface ActivityLog {

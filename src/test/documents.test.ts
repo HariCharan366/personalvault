@@ -3,7 +3,7 @@ import { api } from '@/services/api';
 import { uploadEncryptedFile, downloadEncryptedFile, deleteEncryptedFile } from '@/services/storage';
 import { calculateSha256 } from '@/services/crypto';
 import { exportEncryptedVaultBackup, importEncryptedVaultBackup } from '@/services/backup';
-import { checkCloudHealth } from '@/integrations/supabase';
+import { checkCloudHealth, resetCloudCooldown } from '@/integrations/supabase';
 // @ts-expect-error keepalive.js is plain ESM Vercel serverless handler
 import keepaliveHandler from '../../api/keepalive.js';
 
@@ -188,10 +188,19 @@ describe('Document Management Lifecycle & Storage Operations', () => {
   });
 
   it('accurately detects unreachable cloud health instead of reporting false connected state', async () => {
-    const health = await checkCloudHealth();
-    expect(health.success).toBe(false);
-    expect(['unreachable', 'not_configured', 'error']).toContain(health.state);
-    expect(health.message.length).toBeGreaterThan(10);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    try {
+      const health = await checkCloudHealth(true);
+      expect(health.success).toBe(false);
+      expect(['unreachable', 'not_configured', 'error']).toContain(health.state);
+      expect(health.message.length).toBeGreaterThan(10);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetCloudCooldown();
+    }
   });
 
   it('exports and restores an encrypted .pvault backup preserving folders and ciphertext', async () => {
@@ -242,6 +251,7 @@ describe('Document Management Lifecycle & Storage Operations', () => {
 
     const dl = await downloadEncryptedFile(up.storagePath);
     expect(new TextDecoder().decode(dl.data!)).toBe('Ciphertext-AES-GCM-Payload');
+    await deleteEncryptedFile(up.storagePath);
   });
 
   it('keepalive serverless handler reports health status cleanly', async () => {
