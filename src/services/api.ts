@@ -941,7 +941,7 @@ export const api = {
     }
   },
 
-  async recordLogout(sessionId: string): Promise<void> {
+  async recordLogout(sessionId: string, reason = 'User logged out'): Promise<void> {
     if (!sessionId) return;
     const now = new Date().toISOString();
 
@@ -950,7 +950,7 @@ export const api = {
     for (const item of all) {
       if (item.session_id === sessionId) {
         item.logout_at = now;
-        item.logout_reason = 'User logged out';
+        item.logout_reason = reason;
         await localPut('login_history', item);
       }
     }
@@ -960,7 +960,7 @@ export const api = {
       try {
         await supabase
           .from('login_history')
-          .update({ logout_at: now, logout_reason: 'User logged out' })
+          .update({ logout_at: now, logout_reason: reason })
           .eq('session_id', sessionId);
       } catch (e) {
         console.warn('Record logout failed in Supabase:', e);

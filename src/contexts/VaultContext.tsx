@@ -41,7 +41,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [vaultSettings, setVaultSettings] = useState<VaultSettings | null>(null);
   const [isUnlocked, setIsUnlocked] = useState(true);
   const [vaultKek, setVaultKek] = useState<CryptoKey | null>(null);
-  const [autoLockMinutes, setAutoLockState] = useState<number>(0);
+  const [autoLockMinutes, setAutoLockState] = useState<number>(5);
   const [isLockedOut, setIsLockedOut] = useState(false);
   const [lockoutRemainingSeconds, setLockoutRemainingSeconds] = useState(0);
 
@@ -75,7 +75,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             salt: saltB64,
             pin_verifier: pinVerifier,
             recovery_phrase_hash: phraseHash,
-            auto_lock_minutes: 0,
+            auto_lock_minutes: 5,
             failed_pin_attempts: 0,
             locked_until: null,
             created_at: new Date().toISOString(),

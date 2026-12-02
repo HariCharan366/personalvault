@@ -5,7 +5,7 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Badge } from '@/components/ui/Badge';
-import { Key, Lock, KeyRound } from 'lucide-react';
+import { Key, Lock, KeyRound, Clock } from 'lucide-react';
 
 export const SecuritySettings: React.FC = () => {
   const { updatePassword } = useAuth();
@@ -84,12 +84,24 @@ export const SecuritySettings: React.FC = () => {
       </Card>
 
       {/* Security Status */}
-      <Card className="p-6">
+      <Card className="p-6 space-y-4">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-emerald-500 dark:text-neon-mint" /> Encryption
           </h3>
           <Badge variant="success">Active</Badge>
+        </div>
+
+        <div className="pt-4 border-t border-slate-100 dark:border-white/[0.08] flex items-center justify-between gap-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Clock className="w-4 h-4 text-emerald-500 dark:text-neon-mint" /> Automatic Session Logout
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Logs out automatically after 5 minutes of inactivity or leaving the app.
+            </p>
+          </div>
+          <Badge variant="success">Every 5 mins</Badge>
         </div>
       </Card>
     </div>

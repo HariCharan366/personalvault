@@ -4,10 +4,10 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
-import { Shield, Lock, ArrowRight, Eye, EyeOff } from 'lucide-react';
+import { Shield, Lock, ArrowRight, Eye, EyeOff, Clock } from 'lucide-react';
 
 export const Login: React.FC = () => {
-  const { signIn } = useAuth();
+  const { signIn, sessionExpiredMessage, clearSessionExpiredMessage } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -22,6 +22,7 @@ export const Login: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    clearSessionExpiredMessage();
     if (!password) {
       setError('Please enter your password.');
       return;
@@ -59,6 +60,12 @@ export const Login: React.FC = () => {
         {/* Minimal Password Card */}
         <div className="p-6 sm:p-7 rounded-3xl bg-obsidian-900/90 border border-white/[0.08] shadow-glass-card backdrop-blur-2xl">
           <form onSubmit={handleSubmit} className="space-y-4">
+            {sessionExpiredMessage && !error && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-center justify-center gap-2 font-medium text-center">
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>{sessionExpiredMessage}</span>
+              </div>
+            )}
             <div className="relative">
               <Input
                 id="vault-password"

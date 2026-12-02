@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState, useRef, useCallback } from 'react';
 import { supabase, isSupabaseConfigured } from '@/integrations/supabase';
 import { api } from '@/services/api';
 import { detectDeviceInfo, fetchIpAndLocation } from '@/utils/device';
@@ -18,9 +18,11 @@ interface AuthContextType {
   profile: Profile | null;
   isLoading: boolean;
   currentSessionId: string | null;
+  sessionExpiredMessage: string | null;
+  clearSessionExpiredMessage: () => void;
   signIn: (emailOrPassword: string, maybePassword?: string) => Promise<{ success: boolean; error?: string }>;
   signUp: (email: string, password: string, fullName?: string) => Promise<{ success: boolean; error?: string }>;
-  signOut: () => Promise<void>;
+  signOut: (reason?: string) => Promise<void>;
   resetPassword: (email: string) => Promise<{ success: boolean; error?: string }>;
   updatePassword: (newPassword: string) => Promise<{ success: boolean; error?: string }>;
   refreshProfile: () => Promise<void>;
@@ -31,20 +33,146 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const VAULT_MASTER_PASSWORD = 'Haricharan@2008';
 export const DEFAULT_VAULT_EMAIL = 'panduhari718@gmail.com';
 export const DEFAULT_VAULT_NAME = 'Haricharan';
+export const AUTO_LOGOUT_MS = 5 * 60 * 1000; // 5 minutes
+export const LAST_ACTIVITY_STORAGE_KEY = 'personalvault_last_activity_at';
 
 const LOCAL_STORAGE_AUTH_KEY = 'personalvault_demo_session';
+
+export function isSessionExpired(
+  lastActivityMs: number | null,
+  nowMs = Date.now(),
+  timeoutMs = AUTO_LOGOUT_MS
+): boolean {
+  return lastActivityMs !== null && Number.isFinite(lastActivityMs) && nowMs - lastActivityMs >= timeoutMs;
+}
+
+function readLastActivityTimestamp(): number | null {
+  try {
+    const raw = localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastActivityTimestamp(nowMs = Date.now()): void {
+  try {
+    localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(nowMs));
+  } catch {
+    // ignore storage write errors
+  }
+}
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null);
+
+  const isSigningOutRef = useRef(false);
+  const userRef = useRef<AuthUser | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    sessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  const performSignOut = useCallback(async (reason?: string, isAutoLogout = false) => {
+    if (isSigningOutRef.current) return;
+    isSigningOutRef.current = true;
+
+    try {
+      const activeUser = userRef.current;
+      const userId = activeUser?.id;
+      const sessId = sessionIdRef.current || localStorage.getItem('personalvault_current_session_id');
+      const logoutReason = reason || (isAutoLogout ? 'Auto-logout after 5 minutes of inactivity' : 'User logged out');
+
+      // Clear local session state right away so UI navigates immediately
+      localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
+      localStorage.removeItem('personalvault_current_session_id');
+      localStorage.removeItem(LAST_ACTIVITY_STORAGE_KEY);
+      setUser(null);
+      setProfile(null);
+      setCurrentSessionId(null);
+
+      if (isAutoLogout) {
+        setSessionExpiredMessage('Session ended automatically after 5 minutes of inactivity.');
+      } else {
+        setSessionExpiredMessage(null);
+      }
+
+      if (userId) {
+        const device = detectDeviceInfo();
+        if (sessId) {
+          await api.recordLogout(sessId, logoutReason).catch(() => {});
+          await api.logActivity({
+            user_id: userId,
+            action: isAutoLogout ? 'auto_logout' : 'logout',
+            entity_type: 'auth',
+            entity_id: sessId,
+            entity_name: device.deviceName,
+          }).catch(() => {});
+          await api.revokeSession(sessId).catch(() => {});
+        }
+        try {
+          const allSessions = await api.getActiveSessions(userId);
+          for (const s of allSessions) {
+            if (s.id === sessId || s.is_current || s.device_name === device.deviceName) {
+              await api.revokeSession(s.id).catch(() => {});
+            }
+          }
+        } catch (e) {
+          console.warn('Error cleaning up sessions on logout:', e);
+        }
+      }
+
+      if (isSupabaseConfigured()) {
+        try {
+          await supabase.auth.signOut();
+        } catch (e) {
+          console.error('Sign out error:', e);
+        }
+      }
+    } finally {
+      isSigningOutRef.current = false;
+    }
+  }, []);
 
   // Initialize Auth
   useEffect(() => {
     let mounted = true;
 
+    async function expireStaleSession(): Promise<boolean> {
+      const lastActivity = readLastActivityTimestamp();
+      if (isSessionExpired(lastActivity)) {
+        localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
+        localStorage.removeItem('personalvault_current_session_id');
+        localStorage.removeItem(LAST_ACTIVITY_STORAGE_KEY);
+        if (mounted) {
+          setSessionExpiredMessage('Session ended automatically after 5 minutes of inactivity.');
+        }
+        if (isSupabaseConfigured()) {
+          await supabase.auth.signOut().catch(() => {});
+        }
+        return true;
+      }
+      return false;
+    }
+
     async function initAuth() {
+      const stale = await expireStaleSession();
+      if (stale) {
+        if (mounted) setIsLoading(false);
+        return;
+      }
+
       let restored = false;
       if (isSupabaseConfigured()) {
         try {
@@ -60,6 +188,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (prof && mounted) setProfile(prof);
             const savedSessionId = localStorage.getItem('personalvault_current_session_id');
             setCurrentSessionId(savedSessionId || data.session.access_token.slice(-16));
+            if (!readLastActivityTimestamp()) {
+              writeLastActivityTimestamp();
+            }
             restored = true;
           }
         } catch (e) {
@@ -87,6 +218,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setProfile(parsed.profile);
             const savedSessionId = localStorage.getItem('personalvault_current_session_id');
             setCurrentSessionId(savedSessionId || parsed.sessionId || 'sess_default_active');
+            if (!readLastActivityTimestamp()) {
+              writeLastActivityTimestamp();
+            }
           } catch {
             localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
           }
@@ -102,6 +236,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isSupabaseConfigured()) {
       const { data: sub } = supabase.auth.onAuthStateChange(async (event, session) => {
         if (event === 'SIGNED_IN' && session?.user) {
+          if (isSessionExpired(readLastActivityTimestamp())) {
+            return;
+          }
           const u = {
             id: session.user.id,
             email: session.user.email || '',
@@ -126,6 +263,89 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (subscription) subscription.unsubscribe();
     };
   }, []);
+
+  // Enforce automatic logout after 5 minutes of inactivity (across active tabs & sleep/background)
+  useEffect(() => {
+    if (!user) return;
+
+    if (!readLastActivityTimestamp()) {
+      writeLastActivityTimestamp();
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let lastRecordedActivity = readLastActivityTimestamp() || Date.now();
+
+    const checkAndExpire = (): boolean => {
+      const last = readLastActivityTimestamp() ?? lastRecordedActivity;
+      if (isSessionExpired(last)) {
+        void performSignOut('Auto-logout after 5 minutes of inactivity', true);
+        return true;
+      }
+      return false;
+    };
+
+    const scheduleTimer = () => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      const last = readLastActivityTimestamp() ?? lastRecordedActivity;
+      const remaining = Math.max(0, AUTO_LOGOUT_MS - (Date.now() - last));
+      timeoutHandle = setTimeout(() => {
+        checkAndExpire();
+      }, remaining + 50);
+    };
+
+    const handleUserActivity = () => {
+      if (checkAndExpire()) return;
+      const now = Date.now();
+      // Throttle localStorage writes during rapid events like scroll/touch
+      if (now - lastRecordedActivity >= 1000) {
+        lastRecordedActivity = now;
+        writeLastActivityTimestamp(now);
+        scheduleTimer();
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        checkAndExpire();
+      }
+    };
+
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key === LOCAL_STORAGE_AUTH_KEY && e.newValue === null && userRef.current) {
+        setUser(null);
+        setProfile(null);
+        setCurrentSessionId(null);
+      } else if (e.key === LAST_ACTIVITY_STORAGE_KEY && e.newValue) {
+        const ts = Number(e.newValue);
+        if (Number.isFinite(ts)) {
+          lastRecordedActivity = ts;
+          scheduleTimer();
+        }
+      }
+    };
+
+    scheduleTimer();
+    const intervalHandle = setInterval(checkAndExpire, 5000);
+
+    const activityEvents = ['mousedown', 'keydown', 'touchstart', 'pointerdown', 'scroll', 'click'] as const;
+    for (const evt of activityEvents) {
+      window.addEventListener(evt, handleUserActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('storage', handleStorageChange);
+
+    return () => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      clearInterval(intervalHandle);
+      for (const evt of activityEvents) {
+        window.removeEventListener(evt, handleUserActivity);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('storage', handleStorageChange);
+    };
+  }, [user, performSignOut]);
 
   const refreshProfile = async () => {
     if (user) {
@@ -171,6 +391,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       authUser: AuthUser,
       userProfile: Profile | null
     ): Promise<void> => {
+      writeLastActivityTimestamp();
+      setSessionExpiredMessage(null);
       setUser(authUser);
       setProfile(userProfile);
       setCurrentSessionId(sessionId);
@@ -308,49 +530,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return await signIn(email, password);
   };
 
-  const signOut = async () => {
-    const userId = user?.id;
-    const sessId = currentSessionId || localStorage.getItem('personalvault_current_session_id');
-    const device = detectDeviceInfo();
-
-    if (userId) {
-      if (sessId) {
-        await api.recordLogout(sessId);
-        await api.logActivity({
-          user_id: userId,
-          action: 'logout',
-          entity_type: 'auth',
-          entity_id: sessId,
-          entity_name: device.deviceName,
-        });
-        await api.revokeSession(sessId);
-      }
-      try {
-        const allSessions = await api.getActiveSessions(userId);
-        for (const s of allSessions) {
-          if (s.id === sessId || s.is_current || s.device_name === device.deviceName) {
-            await api.revokeSession(s.id);
-          }
-        }
-      } catch (e) {
-        console.warn('Error cleaning up sessions on logout:', e);
-      }
-    }
-
-    if (isSupabaseConfigured()) {
-      try {
-        await supabase.auth.signOut();
-      } catch (e) {
-        console.error('Sign out error:', e);
-      }
-    }
-
-    localStorage.removeItem(LOCAL_STORAGE_AUTH_KEY);
-    localStorage.removeItem('personalvault_current_session_id');
-    setUser(null);
-    setProfile(null);
-    setCurrentSessionId(null);
+  const signOut = async (reason?: string) => {
+    await performSignOut(reason, false);
   };
+
+  const clearSessionExpiredMessage = useCallback(() => {
+    setSessionExpiredMessage(null);
+  }, []);
 
   const resetPassword = async (email: string): Promise<{ success: boolean; error?: string }> => {
     if (isSupabaseConfigured()) {
@@ -388,6 +574,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         profile,
         isLoading,
         currentSessionId,
+        sessionExpiredMessage,
+        clearSessionExpiredMessage,
         signIn,
         signUp,
         signOut,

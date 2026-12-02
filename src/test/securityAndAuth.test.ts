@@ -1,7 +1,16 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import React from 'react';
+import { render, screen, act, fireEvent } from '@testing-library/react';
 import { api } from '@/services/api';
 import { detectDeviceInfo } from '@/utils/device';
-import { VAULT_MASTER_PASSWORD } from '@/contexts/AuthContext';
+import {
+  AuthProvider,
+  useAuth,
+  VAULT_MASTER_PASSWORD,
+  AUTO_LOGOUT_MS,
+  LAST_ACTIVITY_STORAGE_KEY,
+  isSessionExpired,
+} from '@/contexts/AuthContext';
 import 'fake-indexeddb/auto';
 
 describe('Security, Login History & User Isolation', () => {
@@ -141,6 +150,83 @@ describe('Security, Login History & User Isolation', () => {
 
   it('enforces Haricharan@2008 as the master vault access password', () => {
     expect(VAULT_MASTER_PASSWORD).toBe('Haricharan@2008');
+  });
+
+  it('enforces a strict 5-minute inactivity auto-logout threshold', () => {
+    expect(AUTO_LOGOUT_MS).toBe(5 * 60 * 1000);
+    const t0 = 1_700_000_000_000;
+    expect(isSessionExpired(null, t0)).toBe(false);
+    expect(isSessionExpired(t0, t0 + 4 * 60 * 1000 + 59 * 1000)).toBe(false);
+    expect(isSessionExpired(t0, t0 + 5 * 60 * 1000)).toBe(true);
+  });
+
+  it('expires stale cached session on startup and auto-logs out after 5 minutes of idle time', async () => {
+    localStorage.clear();
+
+    const Probe: React.FC = () => {
+      const { user, isLoading, sessionExpiredMessage } = useAuth();
+      if (isLoading) return React.createElement('div', null, 'loading');
+      return React.createElement(
+        'div',
+        null,
+        user ? `signed-in:${user.email}` : 'signed-out',
+        sessionExpiredMessage ? `|${sessionExpiredMessage}` : ''
+      );
+    };
+
+    // 1. Stale cached session (> 5 mins old) should expire immediately on startup
+    localStorage.setItem(
+      'personalvault_demo_session',
+      JSON.stringify({
+        user: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com' },
+        profile: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com', full_name: 'Haricharan' },
+        sessionId: 'sess_stale_test',
+      })
+    );
+    localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(Date.now() - AUTO_LOGOUT_MS - 1000));
+
+    const first = render(React.createElement(AuthProvider, null, React.createElement(Probe)));
+    expect(await screen.findByText(/signed-out\|Session ended automatically after 5 minutes/)).toBeInTheDocument();
+    first.unmount();
+
+    // 2. Active session logs out automatically when 5 minutes pass without activity
+    localStorage.clear();
+    vi.useFakeTimers();
+    try {
+      const now = Date.now();
+      localStorage.setItem(
+        'personalvault_demo_session',
+        JSON.stringify({
+          user: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com' },
+          profile: { id: '9fb3d8c6-106c-4f12-90b3-c8675890036c', email: 'panduhari718@gmail.com', full_name: 'Haricharan' },
+          sessionId: 'sess_live_idle_test',
+        })
+      );
+      localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
+
+      const second = render(React.createElement(AuthProvider, null, React.createElement(Probe)));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(screen.getByText(/signed-in:/)).toBeInTheDocument();
+
+      // User interacts at 3m -> extends timer by another 5m
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * 60 * 1000);
+        fireEvent.click(window);
+      });
+      expect(screen.getByText(/signed-in:/)).toBeInTheDocument();
+
+      // Advance 5m 1s after last interaction -> auto-logout triggers
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AUTO_LOGOUT_MS + 1000);
+      });
+      expect(screen.getByText(/signed-out\|Session ended automatically after 5 minutes/)).toBeInTheDocument();
+      second.unmount();
+    } finally {
+      vi.useRealTimers();
+      localStorage.clear();
+    }
   });
 });
 
