@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 
 // Ensure crypto is polyfilled/available in test environment if needed
 if (!globalThis.crypto) {
@@ -23,5 +23,17 @@ if (typeof window !== 'undefined') {
       dispatchEvent: () => false,
     }),
   });
+}
+
+// Keep unit tests fast and hermetic so they do not depend on live Supabase network latency
+if (typeof globalThis.fetch === 'function') {
+  const realFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('.supabase.co') || url.includes('ipapi.co')) {
+      throw new TypeError('Failed to fetch: offline test sandbox');
+    }
+    return realFetch(input, init);
+  };
 }
 
